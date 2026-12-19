@@ -104,6 +104,37 @@ static int starts_with(const char *a, const char *b)
     return 1;
 }
 
+/* 枚举目录：want 非空时检查是否出现指定名字；entries_out 返回总项数。 */
+static int dir_scan(const char *path, const char *want, int *entries_out)
+{
+    long dfd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                     (uint64_t)path, 0x10000u, 0, 0, 0);
+    if (dfd < 3) return -1;
+    unsigned char buf[1024];
+    int found = want ? 0 : 1;
+    int entries = 0, guard = 0;
+    for (;;) {
+        long n = (long)ssfl_linux_call(SSFL_NR_getdents64, (uint64_t)dfd,
+                                       (uint64_t)buf, sizeof(buf), 0, 0, 0);
+        if (n < 0) { found = -1; break; }
+        if (n == 0) break;
+        long off = 0;
+        while (off < n) {
+            unsigned reclen = (unsigned)buf[off + 16] |
+                              ((unsigned)buf[off + 17] << 8);
+            const char *nm = (const char *)&buf[off + 19];
+            if (want && str_eq(nm, want)) found = 1;
+            entries++;
+            if (reclen < 20) break;
+            off += reclen;
+        }
+        if (++guard > 200) { found = -1; break; }
+    }
+    (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)dfd, 0, 0, 0, 0, 0);
+    if (entries_out) *entries_out = entries;
+    return found;
+}
+
 static int run(void)
 {
     long r, r2;
@@ -269,6 +300,205 @@ static int run(void)
     check("mkdir_stat_dir", mr == 0 && sr == 0 &&
           (dst.st_mode & 0170000u) == 0040000u, sr);
 
+    /* 7b) 虚拟文件地址层：/、/dev、/tmp、/proc/self/fd、/proc/self/cwd */
+    int vcnt = 0;
+    int has_mp = dir_scan("/", "mp", &vcnt);
+    int has_dev = dir_scan("/", "dev", &vcnt);
+    int has_proc = dir_scan("/", "proc", &vcnt);
+    int has_tmp = dir_scan("/", "tmp", &vcnt);
+    check("vroot_dir", has_mp == 1 && has_dev == 1 && has_proc == 1 &&
+          has_tmp == 1 && vcnt == 6, vcnt);
+    int dnull = dir_scan("/dev", "null", &vcnt);
+    int dzero = dir_scan("/dev", "zero", 0);
+    int durand = dir_scan("/dev", "urandom", 0);
+    check("dev_dir", dnull == 1 && dzero == 1 && durand == 1 && vcnt == 5, vcnt);
+
+    /* 小缓冲续读虚拟目录 /，确认虚拟目录也有可续读偏移 */
+    dfd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                (uint64_t)"/", 0x10000u, 0, 0, 0);
+    if (dfd >= 3) {
+        unsigned char vsmall[64];
+        int ventries = 0, seen = 0, vguard = 0;
+        for (;;) {
+            long n = (long)ssfl_linux_call(SSFL_NR_getdents64, (uint64_t)dfd,
+                                           (uint64_t)vsmall, sizeof(vsmall), 0, 0, 0);
+            if (n < 0 || n == 0) break;
+            long off = 0;
+            while (off < n) {
+                unsigned reclen = (unsigned)vsmall[off + 16] |
+                                  ((unsigned)vsmall[off + 17] << 8);
+                const char *nm = (const char *)&vsmall[off + 19];
+                if (str_eq(nm, "mp") || str_eq(nm, "dev") ||
+                    str_eq(nm, "proc") || str_eq(nm, "tmp")) seen++;
+                ventries++;
+                if (reclen < 20) break;
+                off += reclen;
+            }
+            if (++vguard > 50) break;
+        }
+        (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)dfd, 0, 0, 0, 0, 0);
+        check("vroot_small_chunks", ventries == 6 && seen == 4 && vguard <= 50,
+              ventries);
+    }
+
+    /* /dev/null 写丢弃、读 EOF、fstat 字符设备 */
+    long ndfd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                      (uint64_t)"/dev/null", 2, 0, 0, 0);
+    if (ndfd >= 3) {
+        long wn = (long)ssfl_linux_call(SSFL_NR_write, (uint64_t)ndfd,
+                                        (uint64_t)"discard", 7, 0, 0, 0);
+        char nb[8];
+        long rn = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)ndfd,
+                                        (uint64_t)nb, sizeof(nb), 0, 0, 0);
+        struct linux_statx nst;
+        long fs = (long)ssfl_linux_call(SSFL_NR_fstat, (uint64_t)ndfd,
+                                        (uint64_t)&nst, 0, 0, 0, 0);
+        (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)ndfd, 0, 0, 0, 0, 0);
+        check("dev_null_rw", wn == 7 && rn == 0, rn);
+        check("dev_null_fstat_char", fs == 0 &&
+              (nst.st_mode & 0170000u) == 0020000u &&
+              (nst.st_rdev & 0xffu) == 3u, nst.st_rdev);
+    } else {
+        check("dev_null_rw", 0, ndfd);
+        check("dev_null_fstat_char", 0, ndfd);
+    }
+
+    /* /dev/zero 读全零；/dev/urandom 读随机 */
+    long zfd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                     (uint64_t)"/dev/zero", 0, 0, 0, 0);
+    if (zfd >= 3) {
+        unsigned char zb[16];
+        for (int i = 0; i < 16; i++) zb[i] = 0xa5;
+        long zr = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)zfd,
+                                        (uint64_t)zb, sizeof(zb), 0, 0, 0);
+        int allzero = (zr == 16);
+        for (int i = 0; i < 16 && allzero; i++) if (zb[i] != 0) allzero = 0;
+        (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)zfd, 0, 0, 0, 0, 0);
+        check("dev_zero_read", allzero, zr);
+    } else {
+        check("dev_zero_read", 0, zfd);
+    }
+    long ufd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                     (uint64_t)"/dev/urandom", 0, 0, 0, 0);
+    if (ufd >= 3) {
+        unsigned char ub[16];
+        for (int i = 0; i < 16; i++) ub[i] = 0;
+        long ur = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)ufd,
+                                        (uint64_t)ub, sizeof(ub), 0, 0, 0);
+        int anynz = 0;
+        for (int i = 0; i < 16; i++) if (ub[i]) anynz = 1;
+        (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)ufd, 0, 0, 0, 0, 0);
+        check("dev_urandom_read", ur == 16 && anynz, ur);
+    } else {
+        check("dev_urandom_read", 0, ufd);
+    }
+
+    /* /tmp 映射真实备份目录，文件读写、stat、chdir/getcwd、readlink cwd */
+    int has_dot = dir_scan("/tmp", ".", &vcnt);
+    check("tmp_dir", has_dot == 1, vcnt);
+    long tfd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                     (uint64_t)"/tmp/ssfl_virtual_tmp.txt",
+                                     0x242u, 0644, 0, 0);
+    check("tmp_open_create", tfd >= 3, tfd);
+    if (tfd >= 3) {
+        const char *tmsg = "virtual\n";
+        long tw = (long)ssfl_linux_call(SSFL_NR_write, (uint64_t)tfd,
+                                        (uint64_t)tmsg, 8, 0, 0, 0);
+        (void)ssfl_linux_call(SSFL_NR_lseek, (uint64_t)tfd, 0, 0, 0, 0, 0);
+        char trb[16];
+        long tr = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)tfd,
+                                        (uint64_t)trb, sizeof(trb), 0, 0, 0);
+        struct linux_statx tst;
+        long tsr = (long)ssfl_linux_call(SSFL_NR_stat,
+                                         (uint64_t)"/tmp/ssfl_virtual_tmp.txt",
+                                         (uint64_t)&tst, 0, 0, 0, 0);
+        (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)tfd, 0, 0, 0, 0, 0);
+        int tsame = (tr == 8);
+        for (int i = 0; i < 8 && tsame; i++) if (trb[i] != tmsg[i]) tsame = 0;
+        check("tmp_write_read", tw == 8 && tsame, tr);
+        check("tmp_stat_size", tsr == 0 && tst.st_size == 8 &&
+              (tst.st_mode & 0170000u) == 0100000u, tst.st_size);
+    } else {
+        check("tmp_write_read", 0, tfd);
+        check("tmp_stat_size", 0, tfd);
+    }
+    r = (long)ssfl_linux_call(SSFL_NR_chdir, (uint64_t)"/tmp", 0, 0, 0, 0, 0);
+    r2 = (long)ssfl_linux_call(SSFL_NR_getcwd, (uint64_t)cwd, sizeof(cwd),
+                               0, 0, 0, 0);
+    check("tmp_chdir_getcwd", r == 0 && r2 == 5 && str_eq(cwd, "/tmp"), r2);
+    char lnk[64];
+    long rlk = (long)ssfl_linux_call(SSFL_NR_readlink,
+                                    (uint64_t)"/proc/self/cwd",
+                                    (uint64_t)lnk, sizeof(lnk), 0, 0, 0);
+    int cwdlink_ok = (rlk == 4);
+    if (cwdlink_ok) { lnk[4] = 0; cwdlink_ok = str_eq(lnk, "/tmp"); }
+    check("proc_self_cwd_readlink", cwdlink_ok, rlk);
+    (void)ssfl_linux_call(SSFL_NR_chdir, (uint64_t)"/mp", 0, 0, 0, 0, 0);
+
+    /* /proc/self、/proc/self/fd 目录与动态符号链接 */
+    int pself = dir_scan("/proc", "self", &vcnt);
+    int pfd = dir_scan("/proc/self", "fd", 0);
+    int pcwd = dir_scan("/proc/self", "cwd", 0);
+    check("proc_dirs", pself == 1 && pfd == 1 && pcwd == 1, pself);
+
+    long pfd_src = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                         (uint64_t)"/mp/README.md", 0, 0, 0, 0);
+    if (pfd_src >= 3) {
+        char fdpath[64];
+        const char *pfx = "/proc/self/fd/";
+        int k = 0;
+        while (pfx[k]) { fdpath[k] = pfx[k]; k++; }
+        long fdn = pfd_src;
+        char digits[12];
+        int dn = 0;
+        while (fdn > 0 && dn < 11) { digits[dn++] = (char)('0' + fdn % 10); fdn /= 10; }
+        while (dn > 0) fdpath[k++] = digits[--dn];
+        fdpath[k] = 0;
+
+        long rl2 = (long)ssfl_linux_call(SSFL_NR_readlink, (uint64_t)fdpath,
+                                         (uint64_t)lnk, sizeof(lnk), 0, 0, 0);
+        int link_ok = (rl2 == 13);
+        if (link_ok) { lnk[13] = 0; link_ok = str_eq(lnk, "/mp/README.md"); }
+        check("proc_fd_readlink", link_ok, rl2);
+
+        long pfd_dup = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                             (uint64_t)fdpath, 0, 0, 0, 0);
+        int dup_ok = 0;
+        if (pfd_dup >= 3) {
+            char pb[32];
+            long pr = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)pfd_dup,
+                                            (uint64_t)pb, sizeof(pb), 0, 0, 0);
+            dup_ok = (pr > 0);
+            (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)pfd_dup, 0, 0, 0, 0, 0);
+        }
+        check("proc_fd_open_dup", dup_ok, pfd_dup);
+
+        struct linux_statx lst, fst2;
+        long ls = (long)ssfl_linux_call(SSFL_NR_lstat, (uint64_t)fdpath,
+                                        (uint64_t)&lst, 0, 0, 0, 0);
+        long ss = (long)ssfl_linux_call(SSFL_NR_stat, (uint64_t)fdpath,
+                                        (uint64_t)&fst2, 0, 0, 0, 0);
+        check("proc_fd_lstat_symlink", ls == 0 &&
+              (lst.st_mode & 0170000u) == 0120000u, lst.st_mode);
+        check("proc_fd_stat_follow", ss == 0 &&
+              (fst2.st_mode & 0170000u) == 0100000u && fst2.st_size > 0,
+              fst2.st_size);
+        (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)pfd_src, 0, 0, 0, 0, 0);
+    } else {
+        check("proc_fd_readlink", 0, pfd_src);
+        check("proc_fd_open_dup", 0, pfd_src);
+        check("proc_fd_lstat_symlink", 0, pfd_src);
+        check("proc_fd_stat_follow", 0, pfd_src);
+    }
+
+    /* 虚拟命名空间外路径拒绝，/dev/null access 成功 */
+    long ebad = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                      (uint64_t)"/etc/passwd", 0, 0, 0, 0);
+    long aok = (long)ssfl_linux_call(SSFL_NR_access, (uint64_t)"/dev/null",
+                                     0, 0, 0, 0, 0);
+    check("vnamespace_enoent", ebad == -2 && aok == 0, ebad);
+    (void)ssfl_linux_call(SSFL_NR_chdir, (uint64_t)"/mp", 0, 0, 0, 0, 0);
+
     /* 8) 进程杂项与调度/时间/限制/futex */
     long uid = (long)ssfl_linux_call(SSFL_NR_getuid, 0, 0, 0, 0, 0, 0);
     long euid = (long)ssfl_linux_call(SSFL_NR_geteuid, 0, 0, 0, 0, 0, 0);
@@ -328,6 +558,7 @@ static int run(void)
     return g_fail == 0 ? 0 : 1;
 }
 
+__attribute__((force_align_arg_pointer, noreturn))
 void _start(void)
 {
     int rc = run();

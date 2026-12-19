@@ -11,7 +11,7 @@ SSFL 是 SkylineSystem 外挂的 Linux 系统调用兼容层，单独放在这�
 SSFL/
 ├── include/ssfl_linux.h          373 个 Linux 系统调用号常量和调用封装
 ├── module/ssfl_internal.h        分发器与直接槽表之间的接口
-├── module/ssfl_linux.cpp         主模块、进程表、文件描述符表、分发器
+├── module/ssfl_linux.cpp         主模块、进程表、文件描述符表、虚拟文件地址层、分发器
 ├── module/ssfl_syscall_table.cpp 239 个动态槽的直接入口
 ├── tests/ssfl_probe.c            不依赖 libc 的用户态自检探针
 ├── Makefile
@@ -51,12 +51,13 @@ Linux x86_64 系统调用表一共 373 项。编号大于等于 128 的有 245 �
 启动日志会打印：
 
 ```text
-[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 implemented=115
+[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 implemented=117
 ```
 
-`implemented=115` 是分发分支里接入的 Linux 调用号数量，包含完整语义、简化语义和兼容桩。按功能分：
+`implemented=117` 是分发分支里接入的 Linux 调用号数量，包含完整语义、简化语义和兼容桩。按功能分：
 
-- 文件和目录：`open`、`openat`、`creat`、`read`、`write`、`pread64`、`pwrite64`、`readv`、`writev`、`lseek`、`close`、`dup`、`dup2`、`dup3`、`fcntl`、`fstat`、`stat`、`lstat`、`newfstatat`、`access`、`faccessat`、`chdir`、`getcwd`、`fchdir`、`mkdir`、`mkdirat`、`getdents64`、`fsync`、`fdatasync`、`flock`、`fadvise64`。普通文件走 VFS 契约，目录枚举走 `ext4_dir_*`，新建目录走 `ext4_dir_mk`。标准流 0、1、2 是虚拟的：读 0 返回 0，写 1 和 2 走串口，关闭返回成功。
+- 文件和目录：`open`、`openat`、`creat`、`read`、`write`、`pread64`、`pwrite64`、`readv`、`writev`、`lseek`、`close`、`dup`、`dup2`、`dup3`、`fcntl`、`fstat`、`stat`、`lstat`、`newfstatat`、`access`、`faccessat`、`chdir`、`getcwd`、`fchdir`、`mkdir`、`mkdirat`、`getdents64`、`readlink`、`readlinkat`、`fsync`、`fdatasync`、`flock`、`fadvise64`。普通文件走 VFS 契约，目录枚举走 `ext4_dir_*`，新建目录走 `ext4_dir_mk`。标准流 0、1、2 是虚拟的：读 0 返回 0，写 1 和 2 走串口，关闭返回成功。
+- 虚拟文件地址层：每个进程有独立的虚拟命名空间，路径在进入文件操作前统一规范化和分类。`/` 是虚拟根目录，列出 `mp`、`dev`、`proc`、`tmp`；`/mp/...` 映射到真实 VFS 挂载点；`/tmp/...` 映射到真实目录 `/mp/.ssfl_tmp/...`，第一次使用 `/tmp` 时自动创建这个备份目录；`/dev` 提供 `null`、`zero`、`urandom` 和 `random`，其中 `null` 写丢弃、读返回 0，`zero` 读返回全零，`urandom` 从 `KmodSeatRandomFill` 取随机数；`/proc/self` 提供 `fd` 目录和 `cwd` 符号链接，`/proc/self/fd/N` 是当前进程描述符的符号链接，`readlink` 返回目标虚拟路径，`open` 复制目标描述符状态，普通文件共享同一个 VFS 句柄。虚拟目录的 `getdents64` 按索引动态生成目录项，同样支持小缓冲续读。`lstat`、`newfstatat` 带 `AT_SYMLINK_NOFOLLOW` 时返回符号链接自身属性，`stat` 跟随链接返回目标属性。命名空间外的路径返回 `-ENOENT`。
 - 内存：`mmap`、`munmap`、`mprotect`、`brk`、`msync`、`mincore`、`madvise`。匿名映射用 `VMM::Alloc` 加 VMA 登记实现；`brk` 第一次调用分配 1 MiB 堆场，之后在区间内伸缩。
 - 进程与身份：`getpid`、`gettid`、`getppid`、`getpgrp`、`getpgid`、`getsid`、`setpgid`、`setsid`、`getuid`、`geteuid`、`getgid`、`getegid`、`setuid`、`setgid`、`setreuid`、`setregid`、`setresuid`、`setresgid`、`getresuid`、`getresgid`、`getgroups`、`setgroups`、`setfsuid`、`setfsgid`、`fork`、`vfork`、`exit`、`exit_group`、`wait4`、`kill`、`tgkill`、`tkill`、`pause`、`alarm`、`getitimer`。身份类调用统一返回 0 或空组；`kill` 系列只处理发给自己的信号；`fork` 使用内核已有的 `Schedule::ForkProcess` 和 `Schedule::ForkThread`。
 - 时间、随机数与系统信息：`clock_gettime`、`clock_getres`、`clock_nanosleep`、`nanosleep`、`gettimeofday`、`times`、`sysinfo`、`getrusage`、`uname`、`getrandom`、`getcpu`。单调时钟和实时秒数来自时间契约，随机数来自 `KmodSeatRandomFill`。`uname` 返回 `Skyline` 和 `x86_64`。
@@ -66,7 +67,10 @@ Linux x86_64 系统调用表一共 373 项。编号大于等于 128 的有 245 �
 
 这些不是遗漏的隐藏项，写在这里方便对照：
 
-- `statx`、`openat2`、`io_uring_setup`、`execve`、`clone`、`socket`、`pipe`、`pipe2`、`mremap`、`unlink`、`unlinkat`、`rmdir`、`rename`、`renameat`、`renameat2`、`link`、`linkat`、`symlink`、`readlink`、`truncate`、`ftruncate` 返回 `-ENOSYS`。要跑完整发行版用户态还不够。
+- `statx`、`openat2`、`io_uring_setup`、`execve`、`clone`、`socket`、`pipe`、`pipe2`、`mremap`、`unlink`、`unlinkat`、`rmdir`、`rename`、`renameat`、`renameat2`、`link`、`linkat`、`symlink`、`truncate`、`ftruncate` 返回 `-ENOSYS`。要跑完整发行版用户态还不够。
+- 虚拟命名空间外没有 `/etc`、`/home`、`/bin` 等其他顶层路径，访问它们返回 `-ENOENT`。`/dev` 只有三个设备文件和 `random` 别名，没有终端、管道和套接字；`/proc` 只有 `self`、`self/fd`、`self/cwd`，`/proc/self/fd` 只列出 3 号及以上的已打开描述符，标准流 0、1、2 不在枚举结果里。
+- `/tmp` 的真实内容放在 `/mp/.ssfl_tmp`，会出现在 `/mp` 的目录枚举里；该目录在首次访问 `/tmp` 时创建，QEMU 测试使用 `-snapshot` 时不会写回原盘。`/tmp` 下的删除、重命名和截断仍受上面的 `-ENOSYS` 限制。
+- 符号链接只支持虚拟的 `/proc/self/fd/N` 和 `/proc/self/cwd`，不能在 `/mp` 或 `/tmp` 里创建新的真实符号链接。
 - `mmap` 只接受匿名私有映射；`MAP_FIXED`、文件映射和其他标志组合返回 `-ENOSYS` 或失败。`mprotect` 只检查 VMA 是否存在，不改页表权限。
 - `getdents64` 用目录项计数保存当前位置，小缓冲多次读取会重新打开目录并跳过已消费项。`dup` 复制当前位置，不共享目录游标；目录很大时重新枚举会变慢。`/mp` 的规模不受影响。
 - `futex` 是用户内存轮询加超时，不建立内核等待队列；`FUTEX_WAIT` 值不匹配返回 `-EAGAIN`，超时返回 `-ETIMEDOUT`，`FUTEX_WAKE` 返回 0。
@@ -77,13 +81,12 @@ Linux x86_64 系统调用表一共 373 项。编号大于等于 128 的有 245 �
 
 ## 验证
 
-模块构建后做重定位检查，再把用户态探针替换到测试磁盘的 `hw.elf` 跑 QEMU。探针不依赖 libc，用固定槽 24 打印结果，退出用固定槽 9：
+模块构建后做重定位检查，再把用户态探针替换到测试磁盘的 `hw.elf` 跑 QEMU。探针不依赖 libc，用固定槽 24 打印结果，退出用固定槽 9。探针入口声明了 `__attribute__((force_align_arg_pointer))`，用 Linux GCC 的普通静态编译选项即可，不再需要 `-mgeneral-regs-only` 或 `-mstackrealign`：
 
 ```sh
 gcc -nostdlib -static -no-pie -fno-stack-protector -fno-builtin -O2 \
-    -mgeneral-regs-only -mstackrealign -I SSFL/include \
-    -o /tmp/ssfl_probe SSFL/tests/ssfl_probe.c
-cp --reflink=auto disk.img /tmp/ssfl_disk.img
+    -I SSFL/include -o /tmp/ssfl_probe SSFL/tests/ssfl_probe.c
+cp --sparse=always disk.img /tmp/ssfl_disk.img
 e2rm /tmp/ssfl_disk.img hw.elf
 e2cp /tmp/ssfl_probe /tmp/ssfl_disk.img:/hw.elf
 ```
@@ -92,12 +95,12 @@ e2cp /tmp/ssfl_probe /tmp/ssfl_disk.img:/hw.elf
 
 ```text
 [kmod] boot load: 44 requested, 44 ready, 0 failed
-[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 implemented=115
-[ssfl] PROBE_SUMMARY passed=34
+[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 implemented=117
+[ssfl] PROBE_SUMMARY passed=53
 [ssfl] PROBE_FAILED=0
 [ssfl] PROBE_PASS
 ```
 
-探针覆盖网关和直连两条路径、身份与时间调用、`arch_prctl` 的 FS 基址读写、匿名映射与堆伸缩、文件打开读写与状态查询、新建文件写读回环、目录枚举和 64 字节小缓冲续读、`chdir` 与 `getcwd`、建目录、文件描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 和唤醒路径、串口标准输出。实机日志里没有 `STALL WATCHDOG`，也没有 `Yield under spinlock`。
+探针覆盖网关和直连两条路径、身份与时间调用、`arch_prctl` 的 FS 基址读写、匿名映射与堆伸缩、文件打开读写与状态查询、新建文件写读回环、目录枚举和 64 字节小缓冲续读、`chdir` 与 `getcwd`、建目录、文件描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 和唤醒路径、串口标准输出，以及虚拟文件地址层的 `/`、`/dev`、`/dev/null`、`/dev/zero`、`/dev/urandom`、`/tmp`、`/proc/self/fd`、`/proc/self/cwd`、`readlink`、`lstat` 与 `stat` 的链接跟随差异、虚拟目录小缓冲续读和命名空间外路径拒绝。实机日志里没有 `STALL WATCHDOG`，也没有 `Yield under spinlock`。
 
 不带探针的正常桌面启动里，模块计数从原来的 43 个变成 44 个，`qemu_smoke.sh` 同时接受 43 和 44 两种启动模块数，干净检出的 CI 仍走 43。
