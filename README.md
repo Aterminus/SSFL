@@ -1,1 +1,103 @@
+<!-- SPDX-FileCopyrightText: 2026 Yo-yo-ooo -->
+<!-- SPDX-License-Identifier: MIT -->
+
 # SSFL
+
+SSFL 是 SkylineSystem 外挂的 Linux 系统调用兼容层，单独放在这个仓库里，许可为 MIT。它只以 `kernel.ssfl.linux` 模块的形式加载，不修改内核镜像、系统调用号和固定槽位表。
+
+## 目录
+
+```text
+SSFL/
+├── include/ssfl_linux.h          373 个 Linux 系统调用号常量和调用封装
+├── module/ssfl_internal.h        分发器与直接槽表之间的接口
+├── module/ssfl_linux.cpp         主模块、进程表、文件描述符表、分发器
+├── module/ssfl_syscall_table.cpp 239 个动态槽的直接入口
+├── tests/ssfl_probe.c            不依赖 libc 的用户态自检探针
+├── Makefile
+└── LICENSE
+```
+
+## 构建
+
+在仓库根目录执行：
+
+```sh
+make
+make check
+```
+
+产物是 `../kernel/bin-x86_64/modules/ssfl_linux.ko`。`make check` 检查 `.ko` 的分配段重定位，只允许 `R_X86_64_64`、`R_X86_64_PC32`、`R_X86_64_PLT32`、`R_X86_64_32`、`R_X86_64_32S`。
+
+主仓库的 `make kernel` 会在 `SSFL/Makefile` 存在时顺带执行这里的构建；干净检出没有 `SSFL/` 目录时自动跳过。`modules-saf` 打包时会把 `kernel/bin-x86_64/modules/*.ko` 全部收进 `modules.saf`，不需要改打包脚本。
+
+## 槽位划分
+
+内核固定系统调用 0 到 31 保持原样，32 是可替换调试槽，33 到 63 是未定义的保留固定槽，模块不能注册。动态命名空间是 128 到 511。
+
+Linux x86_64 系统调用表一共 373 项。编号大于等于 128 的有 245 项，其中 239 项可以直接注册到动态槽；剩下 6 项避开已有占用：
+
+- 200 留给启动后自检加载的 `vendor.demo.syscall`；
+- 210 到 214 留给 DOSVM 的读、进入、阶段、按键、内存五个调用。
+
+这 239 项由 `ssfl_syscall_table.cpp` 里的包装函数注册，日志里的 `direct_slots=239` 就是它们。低号 0 到 127 以及 200、210 到 214 共 134 项走 511 网关：用户态把 `rax` 设为 511，`rbx` 放 Linux 调用号，参数仍按 Linux 的 `rdi`、`rsi`、`rdx`、`r10`、`r8`、`r9` 传。网关从内核的 `syscall_frame_t` 里取 `rbx`，再交给同一个分发函数，所以直连槽和网关槽的行为一致。
+
+`include/ssfl_linux.h` 给出 373 个 `SSFL_NR_*` 常量，以及三个调用入口：`ssfl_linux_direct` 强制走直连槽，`ssfl_linux_gateway` 强制走 511 网关，`ssfl_linux_call` 根据编号自动选择。
+
+## 实现内容
+
+模块版本 `1.0.0`，清单名 `kernel.ssfl.linux`，依赖 `kernel.fs.vfs`、`kernel.time.pit`、`kernel.time.rtc`、`kernel.fs.ext4`。用到的接口只有模块导入函数、VFS 契约、时间契约、`ext4_dir_*` 导出和内核已有导出符号，没有新增内核钩子。
+
+启动日志会打印：
+
+```text
+[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 implemented=115
+```
+
+`implemented=115` 是分发分支里接入的 Linux 调用号数量，包含完整语义、简化语义和兼容桩。按功能分：
+
+- 文件和目录：`open`、`openat`、`creat`、`read`、`write`、`pread64`、`pwrite64`、`readv`、`writev`、`lseek`、`close`、`dup`、`dup2`、`dup3`、`fcntl`、`fstat`、`stat`、`lstat`、`newfstatat`、`access`、`faccessat`、`chdir`、`getcwd`、`fchdir`、`mkdir`、`mkdirat`、`getdents64`、`fsync`、`fdatasync`、`flock`、`fadvise64`。普通文件走 VFS 契约，目录枚举走 `ext4_dir_*`，新建目录走 `ext4_dir_mk`。标准流 0、1、2 是虚拟的：读 0 返回 0，写 1 和 2 走串口，关闭返回成功。
+- 内存：`mmap`、`munmap`、`mprotect`、`brk`、`msync`、`mincore`、`madvise`。匿名映射用 `VMM::Alloc` 加 VMA 登记实现；`brk` 第一次调用分配 1 MiB 堆场，之后在区间内伸缩。
+- 进程与身份：`getpid`、`gettid`、`getppid`、`getpgrp`、`getpgid`、`getsid`、`setpgid`、`setsid`、`getuid`、`geteuid`、`getgid`、`getegid`、`setuid`、`setgid`、`setreuid`、`setregid`、`setresuid`、`setresgid`、`getresuid`、`getresgid`、`getgroups`、`setgroups`、`setfsuid`、`setfsgid`、`fork`、`vfork`、`exit`、`exit_group`、`wait4`、`kill`、`tgkill`、`tkill`、`pause`、`alarm`、`getitimer`。身份类调用统一返回 0 或空组；`kill` 系列只处理发给自己的信号；`fork` 使用内核已有的 `Schedule::ForkProcess` 和 `Schedule::ForkThread`。
+- 时间、随机数与系统信息：`clock_gettime`、`clock_getres`、`clock_nanosleep`、`nanosleep`、`gettimeofday`、`times`、`sysinfo`、`getrusage`、`uname`、`getrandom`、`getcpu`。单调时钟和实时秒数来自时间契约，随机数来自 `KmodSeatRandomFill`。`uname` 返回 `Skyline` 和 `x86_64`。
+- 调度与线程杂项：`sched_yield`、`sched_getaffinity`、`sched_setaffinity`、`sched_getparam`、`sched_setparam`、`sched_getscheduler`、`sched_setscheduler`、`sched_get_priority_max`、`sched_get_priority_min`、`sched_rr_get_interval`、`getrlimit`、`setrlimit`、`prlimit64`、`prctl`、`arch_prctl`、`set_tid_address`、`set_robust_list`、`sigaltstack`、`rt_sigaction`、`rt_sigprocmask`、`rt_sigpending`、`personality`、`setpriority`、`getpriority`、`umask`、`futex`。`arch_prctl` 支持读写 `FS_BASE`，会同时更新 MSR 和线程的 `fs` 字段。
+
+## 已知边界
+
+这些不是遗漏的隐藏项，写在这里方便对照：
+
+- `statx`、`openat2`、`io_uring_setup`、`execve`、`clone`、`socket`、`pipe`、`pipe2`、`mremap`、`unlink`、`unlinkat`、`rmdir`、`rename`、`renameat`、`renameat2`、`link`、`linkat`、`symlink`、`readlink`、`truncate`、`ftruncate` 返回 `-ENOSYS`。要跑完整发行版用户态还不够。
+- `mmap` 只接受匿名私有映射；`MAP_FIXED`、文件映射和其他标志组合返回 `-ENOSYS` 或失败。`mprotect` 只检查 VMA 是否存在，不改页表权限。
+- `getdents64` 用目录项计数保存当前位置，小缓冲多次读取会重新打开目录并跳过已消费项。`dup` 复制当前位置，不共享目录游标；目录很大时重新枚举会变慢。`/mp` 的规模不受影响。
+- `futex` 是用户内存轮询加超时，不建立内核等待队列；`FUTEX_WAIT` 值不匹配返回 `-EAGAIN`，超时返回 `-ETIMEDOUT`，`FUTEX_WAKE` 返回 0。
+- `wait4` 消费内核的子进程退出事件；阻塞模式下最多让出 100000 次后返回 `-ECHILD`，`WNOHANG` 没有事件时返回 0。
+- 每个进程最多 16 个状态槽，每个进程最多 32 个文件描述符，路径上限 256 字节；进程状态按需创建，不随内核进程回收通知主动清理。
+- `mprotect`、`ioctl`、`chmod`、`fchmod`、`chown`、`fchown`、`lchown` 不真正修改页权限或 inode；`ioctl` 返回 `-ENOTTY`。
+- `arch_prctl` 只接受 `ARCH_SET_FS` 和 `ARCH_GET_FS`，复制到用户态的地址不能落在内核半区。
+
+## 验证
+
+模块构建后做重定位检查，再把用户态探针替换到测试磁盘的 `hw.elf` 跑 QEMU。探针不依赖 libc，用固定槽 24 打印结果，退出用固定槽 9：
+
+```sh
+gcc -nostdlib -static -no-pie -fno-stack-protector -fno-builtin -O2 \
+    -mgeneral-regs-only -mstackrealign -I SSFL/include \
+    -o /tmp/ssfl_probe SSFL/tests/ssfl_probe.c
+cp --reflink=auto disk.img /tmp/ssfl_disk.img
+e2rm /tmp/ssfl_disk.img hw.elf
+e2cp /tmp/ssfl_probe /tmp/ssfl_disk.img:/hw.elf
+```
+
+然后用这份磁盘启动 QEMU，串口日志里应当看到：
+
+```text
+[kmod] boot load: 44 requested, 44 ready, 0 failed
+[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 implemented=115
+[ssfl] PROBE_SUMMARY passed=34
+[ssfl] PROBE_FAILED=0
+[ssfl] PROBE_PASS
+```
+
+探针覆盖网关和直连两条路径、身份与时间调用、`arch_prctl` 的 FS 基址读写、匿名映射与堆伸缩、文件打开读写与状态查询、新建文件写读回环、目录枚举和 64 字节小缓冲续读、`chdir` 与 `getcwd`、建目录、文件描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 和唤醒路径、串口标准输出。实机日志里没有 `STALL WATCHDOG`，也没有 `Yield under spinlock`。
+
+不带探针的正常桌面启动里，模块计数从原来的 43 个变成 44 个，`qemu_smoke.sh` 同时接受 43 和 44 两种启动模块数，干净检出的 CI 仍走 43。

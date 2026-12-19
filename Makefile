@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: 2026 Yo-yo-ooo
+# SPDX-License-Identifier: MIT
+# SSFL 纯模块 Linux 系统调用兼容层构建。
+# 默认从主仓库根目录被调用，也可在 SSFL 目录单独 `make`。
+
+SS_BUILD_DIR ?= $(abspath ..)
+KERNEL_DIR := $(SS_BUILD_DIR)/kernel
+include $(SS_BUILD_DIR)/gdef.mk
+
+KARCH ?= $(BUILD_ARCH)
+KCXX ?= clang++
+KLD ?= ld.lld
+
+MOD_OBJDIR := obj
+MOD_OUTDIR := $(KERNEL_DIR)/bin-$(KARCH)/modules
+MOD_OUT := $(MOD_OUTDIR)/ssfl_linux.ko
+MOD_SRCS := module/ssfl_linux.cpp module/ssfl_syscall_table.cpp
+MOD_OBJS := $(patsubst module/%.cpp,$(MOD_OBJDIR)/%.cxx.o,$(MOD_SRCS))
+
+# 与 kernel/Makefile 的 KMOD_CXXFLAGS 保持一致：
+# 加载器只接受 ET_REL、-fno-pic/-fno-pie -mcmodel=large 与有限重定位集合。
+MOD_CXXFLAGS := -std=gnu++17 -O2 -g \
+    -target x86_64-unknown-none \
+    -fno-pic -fno-pie -mcmodel=large \
+    -mno-red-zone -mno-sse -mno-sse2 -mno-80387 -mno-mmx \
+    -fno-stack-protector -fno-stack-check -fno-lto \
+    -fno-exceptions -fno-rtti -ffreestanding -nostdinc \
+    -Wno-c++20-designator \
+    -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+    -I$(SS_BUILD_DIR)/kernel/include \
+    -I$(SS_BUILD_DIR)/kernel/src \
+    -I$(SS_BUILD_DIR)/lib/include \
+    -I$(SS_BUILD_DIR)/ablib \
+    -isystem $(SS_BUILD_DIR)/ablib/freestndchdrs/$(KARCH)/include \
+    -Iinclude -Imodule
+MOD_LDFLAGS := -m elf_x86_64 -r
+
+.PHONY: all clean check
+all: $(MOD_OUT)
+
+$(MOD_OBJDIR)/%.cxx.o: module/%.cpp module/ssfl_internal.h include/ssfl_linux.h
+	@mkdir -p $(dir $@)
+	@echo KMOD-CXX $<
+	@$(KCXX) $(MOD_CXXFLAGS) -c $< -o $@
+
+$(MOD_OUT): $(MOD_OBJS)
+	@mkdir -p $(dir $@)
+	@echo KMOD-LD $@
+	@$(KLD) $(MOD_LDFLAGS) -o $@ $(MOD_OBJS)
+
+check: $(MOD_OUT)
+	@echo "== SSFL kmod reloc check =="
+	@bad=$$(readelf -rW "$(MOD_OUT)" | grep -oE 'R_X86_64_[A-Z0-9_]+' | \
+	    grep -vE '^R_X86_64_(64|PC32|PLT32|32|32S)$$' | sort -u); \
+	if [ -n "$$bad" ]; then echo "[FAIL] $(MOD_OUT): $$bad"; exit 1; fi; \
+	echo "[OK] $(MOD_OUT)"
+
+clean:
+	rm -rf $(MOD_OBJDIR) $(MOD_OUT)
