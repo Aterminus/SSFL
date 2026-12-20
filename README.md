@@ -33,7 +33,7 @@ make check
 
 ## 槽位划分
 
-内核固定系统调用 0 到 31 保持原样，32 是可替换调试槽，33 到 63 是未定义的保留固定槽，模块不能注册。动态命名空间是 128 到 511。
+内核固定系统调用 0 到 31 保持原样，32 是 `sched_ctl` 调试槽，33 是 `SYSCALL_ECO` 调试槽，34 到 63 仍是未定义的保留固定槽，模块不能注册。动态命名空间是 128 到 511。
 
 Linux x86_64 系统调用表一共 373 项。编号大于等于 128 的有 245 项，其中 239 项可以直接注册到动态槽；剩下 6 项避开已有占用：
 
@@ -44,14 +44,20 @@ Linux x86_64 系统调用表一共 373 项。编号大于等于 128 的有 245 �
 
 `include/ssfl_linux.h` 给出 373 个 `SSFL_NR_*` 常量，以及三个调用入口：`ssfl_linux_direct` 强制走直连槽，`ssfl_linux_gateway` 强制走 511 网关，`ssfl_linux_call` 根据编号自动选择。
 
+## eco 编号路由
+
+进程描述符 `proc_t` 带一个 `eco` 字段，默认 0。0 按 Skyline 原生 `syscall_lists[]` 路由；1 按 Linux 兼容索引路由，分发器由本模块初始化时通过 `KmodEcoRegister` 绑定，所有者是 `kernel.ssfl.linux`。内核入口 `syscall_handler` 读取当前进程的 `eco`，非 0 时把原始 `syscall_frame_t` 交给对应分发器；`ssfl_eco_dispatch` 直接取 `frame->rax` 作为 Linux 调用号，因此进程切到 eco=1 后可以直接使用 Linux 原生调用号（`read=0`、`write=1`、`getpid=39` 等），不会再被 Skyline 固定槽 0 到 31 截走，也不必绕 511 网关。
+
+切换入口是固定槽 33：`a0=0` 查询当前 eco，`a0=1, a1=eco` 设置，`a0=2, a1=eco` 查询编号是否可用。目标 eco 未注册时返回 `-ENOSYS`。`fork` 和 `sys_load` 创建的新进程继承父进程的 `eco`。`ssfl_linux.h` 里的 `ssfl_eco_get()` 和 `ssfl_eco_set()` 封装了这两个操作；它们只能在当前进程还是 eco=0 时使用，切到 eco=1 后 33 号按 Linux 的 `dup2` 解释，当前没有从 eco=1 切回 0 的入口。
+
 ## 实现内容
 
-模块版本 `1.0.0`，清单名 `kernel.ssfl.linux`，依赖 `kernel.fs.vfs`、`kernel.fs.ext4`、`kernel.fs.fatfs`、`kernel.time.pit`、`kernel.time.rtc`、`kernel.syscall.proc`。用到的接口只有模块导入函数、VFS 契约、时间契约、`ext4_*` 与 `fatfs_*` 原始导出和内核已有导出符号，没有新增内核钩子。
+模块版本 `1.0.0`，清单名 `kernel.ssfl.linux`，依赖 `kernel.fs.vfs`、`kernel.fs.ext4`、`kernel.fs.fatfs`、`kernel.time.pit`、`kernel.time.rtc`、`kernel.syscall.proc`。用到的接口包括模块导入函数、VFS 契约、时间契约、`ext4_*` 与 `fatfs_*` 原始导出、内核已有导出符号，以及 `kernel.eco.v1` 契约里的 `KmodEcoRegister`。eco 注册和分发表是内核通用的生态编号机制，不是为 SSFL 写死的 Linux 分支，固定槽位编号和 `syscall_lists` 治理逻辑都没有改动。
 
 启动日志会打印：
 
 ```text
-[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 implemented=136
+[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 eco=1 implemented=136
 ```
 
 `implemented=136` 是分发分支里接入的 Linux 调用号数量，包含完整语义、简化语义和兼容桩。按功能分：
@@ -64,6 +70,7 @@ Linux x86_64 系统调用表一共 373 项。编号大于等于 128 的有 245 �
 - 内存：`mmap`、`munmap`、`mremap`、`mprotect`、`brk`、`msync`、`mincore`、`madvise`。匿名映射用 `VMM::Alloc` 加 VMA 登记实现；文件映射把文件内容预读进匿名页，目前不写回；`mremap` 支持扩大和缩小，扩大时分配新页复制旧内容；`brk` 第一次调用分配 1 MiB 堆场，之后在区间内伸缩。
 - 时间、随机数与系统信息：`clock_gettime`、`clock_getres`、`clock_nanosleep`、`nanosleep`、`gettimeofday`、`times`、`sysinfo`、`getrusage`、`uname`、`getrandom`、`getcpu`。单调时钟和实时秒数来自时间契约，随机数来自 `KmodSeatRandomFill`。`uname` 返回 `Skyline` 和 `x86_64`。
 - 调度与线程杂项：`sched_yield`、`sched_getaffinity`、`sched_setaffinity`、`sched_getparam`、`sched_setparam`、`sched_getscheduler`、`sched_setscheduler`、`sched_get_priority_max`、`sched_get_priority_min`、`sched_rr_get_interval`、`getrlimit`、`setrlimit`、`prlimit64`、`prctl`、`arch_prctl`、`set_tid_address`、`set_robust_list`、`sigaltstack`、`rt_sigaction`、`rt_sigprocmask`、`rt_sigpending`、`personality`、`setpriority`、`getpriority`、`umask`、`futex`。`arch_prctl` 支持读写 `FS_BASE`，会同时更新 MSR 和线程的 `fs` 字段。
+- 生态编号路由：模块初始化时调用 `KmodEcoRegister(1, "kernel.ssfl.linux", ssfl_eco_dispatch)` 绑定 eco=1；分发器直接以 `frame->rax` 作为 Linux 调用号进入 `ssfl_dispatch`。原有 239 个动态直连槽和 511 网关继续保留，方便仍处于 eco=0 的进程调用。
 
 ## 已知边界
 
@@ -78,6 +85,7 @@ Linux x86_64 系统调用表一共 373 项。编号大于等于 128 的有 245 �
 - `futex` 是用户内存轮询加超时，不建立内核等待队列；`FUTEX_WAIT` 值不匹配返回 `-EAGAIN`，超时返回 `-ETIMEDOUT`，`FUTEX_WAKE` 返回 0。`wait4` 消费内核的子进程退出事件；阻塞模式下最多让出 100000 次后返回 `-ECHILD`，`WNOHANG` 没有事件时返回 0。
 - 每个进程最多 16 个状态槽，每个进程最多 32 个文件描述符，路径上限 256 字节；进程状态按需创建，不随内核进程回收通知主动清理。全局最多 8 条管道，每条缓冲区 4 KiB。
 - `arch_prctl` 只接受 `ARCH_SET_FS` 和 `ARCH_GET_FS`，复制到用户态的地址不能落在内核半区。
+- eco=1 是单向切换：进程在 eco=1 下 `rax` 按 Linux 调用号解释，33 号会落到 Linux 的 `dup2`，没有从 eco=1 切回 0 的 Skyline 调用；父进程和 fork 前的 eco=0 进程不受影响。探针从 eco=0 启动，在子进程里验证切换和 fork 继承。
 
 ## 验证
 
@@ -95,12 +103,12 @@ e2cp /tmp/ssfl_probe /tmp/ssfl_disk.img:/hw.elf
 
 ```text
 [kmod] boot load: 44 requested, 44 ready, 0 failed
-[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 implemented=136
-[ssfl] PROBE_SUMMARY passed=64
+[ssfl] kernel.ssfl.linux ready: direct_slots=239 gateway=511 eco=1 implemented=136
+[ssfl] PROBE_SUMMARY passed=66
 [ssfl] PROBE_FAILED=0
 [ssfl] PROBE_PASS
 ```
 
-探针覆盖网关和直连两条路径、身份与时间调用、`arch_prctl` 的 FS 基址读写、匿名映射与堆伸缩、文件打开读写与真实 `stat` 元数据、新建文件写读回环、目录枚举和 64 字节小缓冲续读、`chdir` 与 `getcwd`、建目录、文件描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 和唤醒路径、串口标准输出，以及虚拟文件地址层的 `/`、`/dev`、`/tmp`、`/proc/self/fd`、`/proc/self/cwd`、`readlink`、`lstat` 与 `stat` 的链接跟随差异、虚拟目录小缓冲续读和命名空间外路径拒绝。扩展项包括 `statx`、`openat2`、`pipe2` 非阻塞读写与排空后 EOF、`fork` 继承管道并回收退出事件、`truncate`/`chmod`/`chown`/`utimensat`、硬链接共享 inode、符号链接创建与 `readlink`、`rename`/`unlink`/`rmdir`、`mremap` 和文件 `mmap`。实机日志里没有 `STALL WATCHDOG`，也没有 `Yield under spinlock`。
+探针覆盖网关和直连两条路径、身份与时间调用、`arch_prctl` 的 FS 基址读写、匿名映射与堆伸缩、文件打开读写与真实 `stat` 元数据、新建文件写读回环、目录枚举和 64 字节小缓冲续读、`chdir` 与 `getcwd`、建目录、文件描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 和唤醒路径、串口标准输出，以及虚拟文件地址层的 `/`、`/dev`、`/tmp`、`/proc/self/fd`、`/proc/self/cwd`、`readlink`、`lstat` 与 `stat` 的链接跟随差异、虚拟目录小缓冲续读和命名空间外路径拒绝。扩展项包括 `statx`、`openat2`、`pipe2` 非阻塞读写与排空后 EOF、`fork` 继承管道并回收退出事件、`truncate`/`chmod`/`chown`/`utimensat`、硬链接共享 inode、符号链接创建与 `readlink`、`rename`/`unlink`/`rmdir`、`mremap` 和文件 `mmap`，以及 eco 编号路由：拒绝未注册的 eco 目标，子进程切到 eco=1 后直接调用 Linux 低号 `getpid`、`fork`、`wait4`、`exit`，并验证孙进程继承 eco=1。实机日志里没有 `STALL WATCHDOG`，也没有 `Yield under spinlock`。
 
 不带探针的正常桌面启动里，模块计数从原来的 43 个变成 44 个，`qemu_smoke.sh` 同时接受 43 和 44 两种启动模块数，干净检出的 CI 仍走 43。

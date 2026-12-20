@@ -434,4 +434,24 @@ static inline uint64_t ssfl_linux_call(uint64_t nr, uint64_t a0,
     return ssfl_linux_gateway(nr, a0, a1, a2, a3, a4, a5);
 }
 
+/* 进程描述符 eco 编号：
+ *   0 = Skyline 原生系统调用表；1 = Linux 兼容索引（本模块注册）。
+ * 切换入口是 Skyline 固定保留槽 33（SYSCALL_ECO）：
+ *   a0=0 GET，a0=1 SET(a1=eco)，a0=2 QUERY(a1=eco)。
+ * 注意：切到 eco=1 后 rax 按 Linux 调用号解释，不能再调用 33（那是 dup2）。 */
+#define SSFL_ECO_NATIVE 0u
+#define SSFL_ECO_LINUX  1u
+#define SSFL_SKY_NR_ECO 33u
+
+static inline uint64_t ssfl_eco_get(void)
+{
+    return ssfl_linux_direct(SSFL_SKY_NR_ECO, 0u, 0u, 0u, 0u, 0u, 0u);
+}
+
+static inline uint64_t ssfl_eco_set(uint32_t eco)
+{
+    return ssfl_linux_direct(SSFL_SKY_NR_ECO, 1u, (uint64_t)eco,
+                             0u, 0u, 0u, 0u);
+}
+
 #endif

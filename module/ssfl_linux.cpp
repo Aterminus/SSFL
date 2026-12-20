@@ -32,6 +32,9 @@ extern "C" void kfree(void *);
 
 KMOD_IMPORT_FN(kprintf_, int, (const char *, ...), "kernel", "kprintf_",
                "kernel.log.v1");
+KMOD_IMPORT_FN(KmodEcoRegister, int32_t,
+               (uint32_t, const char *, kmod_syscall_fn),
+               "kernel", "KmodEcoRegister", KMOD_CONTRACT_KERNEL_ECO);
 KMOD_IMPORT_SYNC(sync);
 KMOD_IMPORT_EX(ssfl_vfs, const kmod_vfs_ops_t *, "kernel.fs.vfs",
                KMOD_CONTRACT_VFS_V1, KMOD_CONTRACT_VFS_V1, 1u, 0u,
@@ -3105,6 +3108,17 @@ extern "C" uint64_t ssfl_gateway(uint64_t a0, uint64_t a1, uint64_t a2,
     return ssfl_dispatch(f->rbx, a0, a1, a2, a3, a4, a5, frame);
 }
 
+/* eco=1 分发入口：内核按 proc_t::eco 路由时直接把原始 syscall 帧传进来，
+ * Linux 调用号就是 frame->rax（不再需要 511 网关里的 rbx 转存）。 */
+extern "C" uint64_t ssfl_eco_dispatch(uint64_t a0, uint64_t a1, uint64_t a2,
+                                       uint64_t a3, uint64_t a4, uint64_t a5,
+                                       void *frame)
+{
+    syscall_frame_t *f = (syscall_frame_t *)frame;
+    if (!f) return (uint64_t)(int64_t)-EINVAL;
+    return ssfl_dispatch(f->rax, a0, a1, a2, a3, a4, a5, frame);
+}
+
 extern "C" uint64_t ssfl_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
                                   uint64_t a2, uint64_t a3, uint64_t a4,
                                   uint64_t a5, void *frame)
@@ -3414,8 +3428,15 @@ static int32_t ssfl_mod_init(void)
 {
     if (!ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync) return KMOD_ERR_UNRESOLVED;
     g_ready = true;
+    int32_t erc = KmodEcoRegister(KMOD_ECO_LINUX, "kernel.ssfl.linux",
+                                  ssfl_eco_dispatch);
+    if (erc != KMOD_OK) {
+        g_ready = false;
+        kprintf_("[ssfl] eco=1 register failed rc=%d\n", (int)erc);
+        return erc;
+    }
     kprintf_("[ssfl] kernel.ssfl.linux ready: direct_slots=%u gateway=511 "
-             "implemented=%u\n",
+             "eco=1 implemented=%u\n",
              (unsigned)g_ssfl_direct_count, (unsigned)g_supported_count);
     return KMOD_OK;
 }
