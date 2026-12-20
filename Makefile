@@ -8,8 +8,8 @@ KERNEL_DIR := $(SS_BUILD_DIR)/kernel
 include $(SS_BUILD_DIR)/gdef.mk
 
 KARCH ?= $(BUILD_ARCH)
-KCXX ?= clang++
-KLD ?= ld.lld
+KCXX ?= g++
+KLD ?= ld
 
 MOD_OBJDIR := obj
 MOD_OUTDIR := $(KERNEL_DIR)/bin-$(KARCH)/modules
@@ -20,12 +20,11 @@ MOD_OBJS := $(patsubst module/%.cpp,$(MOD_OBJDIR)/%.cxx.o,$(MOD_SRCS))
 # 与 kernel/Makefile 的 KMOD_CXXFLAGS 保持一致：
 # 加载器只接受 ET_REL、-fno-pic/-fno-pie -mcmodel=large 与有限重定位集合。
 MOD_CXXFLAGS := -std=gnu++17 -O2 -g \
-    -target x86_64-unknown-none \
     -fno-pic -fno-pie -mcmodel=large \
     -mno-red-zone -mno-sse -mno-sse2 -mno-80387 -mno-mmx \
     -fno-stack-protector -fno-stack-check -fno-lto \
     -fno-exceptions -fno-rtti -ffreestanding -nostdinc \
-    -Wno-c++20-designator \
+    -Wno-narrowing \
     -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
     -I$(SS_BUILD_DIR)/kernel/include \
     -I$(SS_BUILD_DIR)/kernel/src \

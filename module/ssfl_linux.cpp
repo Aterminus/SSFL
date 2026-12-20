@@ -22,6 +22,7 @@
 #include <klib/kio.h>
 #include <klib/serial.h>
 #include <fs/skyext4.h>
+#include <fs/skyfat.h>
 
 #include "ssfl_internal.h"
 #include "ssfl_linux.h"
@@ -46,6 +47,8 @@ KMOD_DEPENDS("kernel.fs.vfs", dep_fs_vfs);
 KMOD_DEPENDS("kernel.time.pit", dep_time_pit);
 KMOD_DEPENDS("kernel.time.rtc", dep_time_rtc);
 KMOD_DEPENDS("kernel.fs.ext4", dep_fs_ext4);
+KMOD_DEPENDS("kernel.fs.fatfs", dep_fs_fatfs);
+KMOD_DEPENDS("kernel.syscall.proc", dep_syscall_proc);
 
 namespace {
 
@@ -63,7 +66,9 @@ constexpr uint32_t kMapFixed = 0x10u;
 constexpr int32_t kMaxProc = 16;
 constexpr int32_t kMaxFd = 32;
 constexpr uint32_t kPathMax = 256u;
-constexpr uint32_t kBrkPages = 256u; /* 1 MiB 进程堆场 */
+constexpr uint32_t kBrkPages = 2048u; /* 8 MiB 进程堆场 */
+constexpr int32_t kMaxPipes = 8;
+constexpr uint32_t kPipeBufSize = 4096u;
 
 constexpr uint32_t kS_IFREG = 0100000u;
 constexpr uint32_t kS_IFDIR = 0040000u;
@@ -91,6 +96,7 @@ enum ssfl_vkind : uint8_t {
     SSFL_VK_DEV_URANDOM = 5,
     SSFL_VK_PROC_FD_LINK = 6,
     SSFL_VK_PROC_CWD_LINK = 7,
+    SSFL_VK_PIPE = 8,
 };
 
 enum ssfl_vdir_id : uint8_t {
@@ -109,6 +115,8 @@ struct ssfl_fd_entry {
     uint32_t flags;
     uint32_t path_len;
     uint32_t dir_pos; /* 目录 fd 已消费的目录项数，供小缓冲多次 getdents64 续读 */
+    int32_t pipe_id;
+    int32_t pipe_end; /* 0 = 读端，1 = 写端 */
     uint8_t kind;
     uint8_t vdir;
     uint8_t pad0;
@@ -121,6 +129,8 @@ struct ssfl_fd_meta {
     int32_t sky_fd;
     uint32_t flags;
     uint32_t dir_pos;
+    int32_t pipe_id;
+    int32_t pipe_end;
     uint8_t kind;
     uint8_t vdir;
     char vpath[kPathMax];
@@ -147,9 +157,22 @@ struct ssfl_proc_state {
     ssfl_fd_entry fds[kMaxFd];
 };
 
+struct ssfl_pipe {
+    int32_t used;
+    int32_t readers;
+    int32_t writers;
+    uint32_t head;
+    uint32_t tail;
+    uint32_t count;
+    uint8_t data[kPipeBufSize];
+};
+
 static ssfl_proc_state g_procs[kMaxProc];
+static ssfl_pipe g_pipes[kMaxPipes];
 static int32_t g_lock = 0;
 static bool g_ready = false;
+constexpr uint32_t kLinuxO_NONBLOCK = 04000u;
+constexpr uint32_t kLinuxO_CLOEXEC = 02000000u;
 
 struct ssfl_timeval {
     int64_t tv_sec;
@@ -193,6 +216,40 @@ struct ssfl_stat {
     int64_t __unused[3];
 };
 static_assert(sizeof(ssfl_stat) == 144u, "Linux x86_64 stat layout");
+
+struct ssfl_statx_timestamp {
+    int64_t tv_sec;
+    uint32_t tv_nsec;
+    int32_t reserved;
+};
+/* Linux x86_64 struct statx（256 字节）。 */
+struct ssfl_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0;
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    ssfl_statx_timestamp stx_atime;
+    ssfl_statx_timestamp stx_btime;
+    ssfl_statx_timestamp stx_ctime;
+    ssfl_statx_timestamp stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint32_t stx_dio_mem_align;
+    uint32_t stx_dio_offset_align;
+    uint64_t __spare3[12];
+};
+static_assert(sizeof(ssfl_statx) == 256u, "Linux x86_64 statx layout");
 
 struct ssfl_iovec {
     uint64_t iov_base;
@@ -273,6 +330,19 @@ static inline void ssfl_unlock(uint64_t flags)
 {
     if (sync) sync->spinlock_unlock(&g_lock);
     if (sync) sync->irq_restore(flags);
+}
+
+/* 管道表与进程 FD 表共用 g_lock。调用方需持锁。 */
+static void ssfl_pipe_ref_locked(int32_t id, int32_t end, int32_t delta)
+{
+    if (id < 0 || id >= kMaxPipes) return;
+    ssfl_pipe *pp = &g_pipes[id];
+    if (!pp->used) return;
+    if (end == 0) pp->readers += delta;
+    else pp->writers += delta;
+    if (pp->readers <= 0 && pp->writers <= 0) {
+        ssfl_memset(pp, 0, sizeof(*pp));
+    }
 }
 
 static pagemap_t *ssfl_pagemap(void)
@@ -385,6 +455,8 @@ static void ssfl_meta_from_entry(const ssfl_fd_entry *e, ssfl_fd_meta *m)
     m->sky_fd = e->sky_fd;
     m->flags = e->flags;
     m->dir_pos = e->dir_pos;
+    m->pipe_id = e->pipe_id;
+    m->pipe_end = e->pipe_end;
     m->kind = e->kind;
     m->vdir = e->vdir;
     ssfl_strcpy_cap(m->vpath, sizeof(m->vpath), e->path);
@@ -458,12 +530,79 @@ static int32_t ssfl_alloc_fd_meta(const ssfl_fd_meta *m, uint32_t flags, int32_t
     e->sky_fd = m->sky_fd;
     e->flags = flags;
     e->dir_pos = 0;
+    e->pipe_id = m->pipe_id;
+    e->pipe_end = m->pipe_end;
     e->kind = m->kind;
     e->vdir = m->vdir;
     ssfl_strcpy_cap(e->path, sizeof(e->path), m->vpath);
     e->path_len = (uint32_t)ssfl_strlen(e->path);
     ssfl_unlock(fl);
     *out_fd = lfd;
+    return 0;
+}
+
+static uint64_t ssfl_close_common(uint64_t fd_raw);
+
+static uint64_t ssfl_pipe_common(uint64_t pipefd_uptr, uint64_t flags_raw)
+{
+    uint32_t flags = (uint32_t)flags_raw;
+    if (flags & ~(kLinuxO_CLOEXEC | kLinuxO_NONBLOCK))
+        return (uint64_t)(int64_t)-EINVAL;
+    if (pipefd_uptr == 0) return (uint64_t)(int64_t)-EFAULT;
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
+    int32_t fds[2] = {-1, -1};
+    uint64_t fl = ssfl_lock();
+    int32_t id = -1;
+    for (int32_t i = 0; i < kMaxPipes; i++) {
+        if (!g_pipes[i].used) { id = i; break; }
+    }
+    if (id < 0) {
+        ssfl_unlock(fl);
+        return (uint64_t)(int64_t)-EMFILE;
+    }
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    if (!p) {
+        ssfl_unlock(fl);
+        return (uint64_t)(int64_t)-ENFILE;
+    }
+    fds[0] = ssfl_fd_alloc_locked(p, 3);
+    if (fds[0] < 0) {
+        ssfl_unlock(fl);
+        return (uint64_t)(int64_t)-EMFILE;
+    }
+    /* 临时占位防止第二次分配拿到同一个槽 */
+    p->fds[fds[0]].used = 1;
+    fds[1] = ssfl_fd_alloc_locked(p, 3);
+    if (fds[1] < 0) {
+        p->fds[fds[0]].used = 0;
+        if (flags & kLinuxO_CLOEXEC) {}
+        ssfl_unlock(fl);
+        return (uint64_t)(int64_t)-EMFILE;
+    }
+    ssfl_pipe *pp = &g_pipes[id];
+    ssfl_memset(pp, 0, sizeof(*pp));
+    pp->used = 1;
+    pp->readers = 1;
+    pp->writers = 1;
+    for (int32_t k = 0; k < 2; k++) {
+        ssfl_fd_entry *e = &p->fds[fds[k]];
+        ssfl_memset(e, 0, sizeof(*e));
+        e->used = 1;
+        e->is_dir = 0;
+        e->sky_fd = -1;
+        e->flags = flags;
+        e->pipe_id = id;
+        e->pipe_end = k;
+        e->kind = SSFL_VK_PIPE;
+        e->vdir = SSFL_VD_NONE;
+    }
+    ssfl_unlock(fl);
+    if (!ssfl_copy_to_user(pipefd_uptr, fds, sizeof(fds))) {
+        ssfl_close_common((uint64_t)fds[0]);
+        ssfl_close_common((uint64_t)fds[1]);
+        return (uint64_t)(int64_t)-EFAULT;
+    }
     return 0;
 }
 
@@ -481,27 +620,137 @@ static void ssfl_root_slash(char *path, uint32_t cap)
     }
 }
 
+static int32_t ssfl_norm_rc(int32_t rc)
+{
+    if (rc > 0) return -rc;
+    return rc;
+}
+
+/* VFS 解析路径所属挂载点，按 fstype 自动选择 SkyExt4 / SkyFAT 后端。 */
+static uint32_t ssfl_fs_fstype(const char *rpath)
+{
+    if (!ssfl_vfs || !rpath) return KMOD_VFS_FST_EXT4;
+    char p[kPathMax];
+    ssfl_strcpy_cap(p, sizeof(p), rpath);
+    ssfl_root_slash(p, sizeof(p));
+    kmod_vfs_mount_info_t info;
+    ssfl_memset(&info, 0, sizeof(info));
+    info.version = KMOD_VFS_MOUNT_INFO_VERSION;
+    info.size = (uint32_t)sizeof(kmod_vfs_mount_info_t);
+    if (ssfl_vfs->resolve(p, &info) == 0 && info.fstype != KMOD_VFS_FST_UNKNOWN)
+        return info.fstype;
+    return KMOD_VFS_FST_EXT4;
+}
+
+constexpr size_t kDirStoreSize =
+    sizeof(ext4_dir) > sizeof(SkyFatDir) ? sizeof(ext4_dir) : sizeof(SkyFatDir);
+
+static int32_t ssfl_fs_dir_open_raw(void *store, const char *rpath,
+                                    uint32_t *fst_out)
+{
+    if (!store || !rpath) return -EINVAL;
+    char p[kPathMax];
+    ssfl_strcpy_cap(p, sizeof(p), rpath);
+    ssfl_root_slash(p, sizeof(p));
+    uint32_t fst = ssfl_fs_fstype(p);
+    if (fst_out) *fst_out = fst;
+    int32_t rc;
+    if (fst == KMOD_VFS_FST_FATFS)
+        rc = fatfs_dir_open((SkyFatDir *)store, p);
+    else
+        rc = ext4_dir_open((ext4_dir *)store, p);
+    return ssfl_norm_rc(rc);
+}
+
+static int32_t ssfl_fs_dir_close_raw(void *store, uint32_t fst)
+{
+    if (!store) return -EINVAL;
+    int32_t rc;
+    if (fst == KMOD_VFS_FST_FATFS)
+        rc = fatfs_dir_close((SkyFatDir *)store);
+    else
+        rc = ext4_dir_close((ext4_dir *)store);
+    return ssfl_norm_rc(rc);
+}
+
+/* 读取下一条目录项；name 由调用方提供缓冲区，空项以 nlen==0 返回。 */
+static bool ssfl_fs_dir_next_raw(void *store, uint32_t fst, char *name,
+                                 size_t cap, size_t *nlen, uint64_t *ino,
+                                 uint8_t *dtype)
+{
+    if (!store || !name || cap == 0 || !nlen || !ino || !dtype) return false;
+    *nlen = 0;
+    *ino = 0;
+    *dtype = 0;
+    if (fst == KMOD_VFS_FST_FATFS) {
+        const SkyFatDirEntry *de = fatfs_dir_next((SkyFatDir *)store);
+        if (!de) return false;
+        size_t n = 0;
+        while (n < 255u && de->name[n]) n++;
+        if (de->name_length > 0 && (size_t)de->name_length < n)
+            n = de->name_length;
+        if (n + 1u > cap) n = cap - 1u;
+        ssfl_memcpy(name, de->name, n);
+        name[n] = '\0';
+        *nlen = n;
+        *ino = de->slot_offset + 1u;
+        *dtype = (de->attr & 0x10u) ? 4u : 8u;
+        return true;
+    }
+    const ext4_direntry *de = ext4_dir_entry_next((ext4_dir *)store);
+    if (!de) return false;
+    *ino = (uint64_t)de->inode;
+    if (de->inode == 0 || de->name_length == 0) {
+        name[0] = '\0';
+        *nlen = 0;
+        return true;
+    }
+    size_t n = 0;
+    while (n < (size_t)de->name_length && n < 255u && de->name[n]) n++;
+    if (n + 1u > cap) n = cap - 1u;
+    ssfl_memcpy(name, de->name, n);
+    name[n] = '\0';
+    *nlen = n;
+    if (de->inode_type == EXT4_DE_DIR) *dtype = 4;
+    else if (de->inode_type == EXT4_DE_REG_FILE) *dtype = 8;
+    else if (de->inode_type == EXT4_DE_SYMLINK) *dtype = 10;
+    return true;
+}
+
 static int32_t ssfl_real_dir_exists(const char *rpath)
+{
+    if (!rpath || rpath[0] != '/') return -ENOENT;
+    alignas(16) uint8_t store[kDirStoreSize];
+    ssfl_memset(store, 0, sizeof(store));
+    uint32_t fst = KMOD_VFS_FST_EXT4;
+    int32_t rc = ssfl_fs_dir_open_raw(store, rpath, &fst);
+    if (rc != 0) return rc;
+    ssfl_fs_dir_close_raw(store, fst);
+    return 0;
+}
+
+static int32_t ssfl_fs_dir_mk_rpath(const char *rpath)
 {
     if (!rpath || rpath[0] != '/') return -ENOENT;
     char p[kPathMax];
     ssfl_strcpy_cap(p, sizeof(p), rpath);
     ssfl_root_slash(p, sizeof(p));
-    ext4_dir dir;
-    ssfl_memset(&dir, 0, sizeof(dir));
-    int32_t rc = ext4_dir_open(&dir, p);
-    if (rc != 0) return rc > 0 ? -rc : (rc < 0 ? rc : -EINVAL);
-    ext4_dir_close(&dir);
-    return 0;
+    uint32_t fst = ssfl_fs_fstype(p);
+    int32_t rc;
+    if (fst == KMOD_VFS_FST_FATFS)
+        rc = fatfs_dir_mk(p);
+    else
+        rc = ext4_dir_mk(p);
+    return ssfl_norm_rc(rc);
 }
 
 static int32_t ssfl_tmp_ensure(void)
 {
     if (ssfl_real_dir_exists(kSsflTmpBacking) == 0) return 0;
-    int32_t rc = ext4_dir_mk(kSsflTmpBacking);
+    int32_t rc = ssfl_fs_dir_mk_rpath(kSsflTmpBacking);
     if (rc == 0) return 0;
     if (ssfl_real_dir_exists(kSsflTmpBacking) == 0) return 0;
-    return rc > 0 ? -rc : (rc < 0 ? rc : -EIO);
+    return rc;
 }
 
 /* 虚拟路径 -> 真实 VFS 路径；只有 /mp 与 /tmp 两个挂载映射。 */
@@ -714,6 +963,40 @@ static void ssfl_dev_stat(const char *vpath, uint8_t kind, ssfl_stat *st)
                         ssfl_hash_path(vpath), 1u, (1ull << 8) | minor);
 }
 
+/* 按挂载点文件系统类型取真实元数据；ext4 与 FAT 字段归一化为 Linux stat。 */
+static int32_t ssfl_fs_stat_rpath(const char *rpath, bool follow, ssfl_stat *st)
+{
+    if (!rpath || rpath[0] != '/') return -ENOENT;
+    uint32_t fst = ssfl_fs_fstype(rpath);
+    if (fst == KMOD_VFS_FST_FATFS) {
+        SkyFatStat fs;
+        ssfl_memset(&fs, 0, sizeof(fs));
+        int32_t rc = ssfl_norm_rc(fatfs_stat(rpath, &fs));
+        if (rc < 0) return rc;
+        uint32_t mode = (fs.is_dir ? (kS_IFDIR | 0755u) : (kS_IFREG | 0644u));
+        ssfl_fill_stat_full(st, mode, (int64_t)fs.size,
+                            ssfl_hash_path(rpath), fs.is_dir ? 2u : 1u, 0);
+        st->st_atime = fs.atime;
+        st->st_mtime = fs.mtime;
+        st->st_ctime = fs.ctime;
+        return 0;
+    }
+    SkyExt4Stat es;
+    ssfl_memset(&es, 0, sizeof(es));
+    int32_t rc = ssfl_norm_rc(ext4_stat(rpath, &es, follow ? 1 : 0));
+    if (rc < 0) return rc;
+    ssfl_fill_stat_full(st, es.mode, (int64_t)es.size,
+                        es.inode ? (uint64_t)es.inode : 1u,
+                        es.links ? (uint64_t)es.links : 1u, 0);
+    st->st_uid = es.uid;
+    st->st_gid = es.gid;
+    st->st_blocks = es.blocks512;
+    st->st_atime = es.atime;
+    st->st_mtime = es.mtime;
+    st->st_ctime = es.ctime;
+    return 0;
+}
+
 static int32_t ssfl_stat_from_meta(const ssfl_fd_meta *m, ssfl_stat *st)
 {
     if (m->kind == SSFL_VK_VDIR) {
@@ -727,6 +1010,21 @@ static int32_t ssfl_stat_from_meta(const ssfl_fd_meta *m, ssfl_stat *st)
         return 0;
     }
     if (m->kind == SSFL_VK_REAL) {
+        char rp[kPathMax];
+        if (ssfl_vpath_to_rpath(m->vpath, rp, sizeof(rp)) == 0) {
+            int32_t rc = ssfl_fs_stat_rpath(rp, true, st);
+            if (rc == 0) return 0;
+            if (!m->is_dir && m->sky_fd >= 0) {
+                uint64_t sz = 0;
+                int32_t sr = ssfl_vfs->file_size(m->sky_fd, &sz);
+                if (sr == 0) {
+                    ssfl_fill_stat_full(st, kS_IFREG | 0644u, (int64_t)sz,
+                                        ssfl_hash_path(m->vpath), 1u, 0);
+                    return 0;
+                }
+            }
+            return rc;
+        }
         if (m->is_dir) {
             ssfl_fill_stat_full(st, kS_IFDIR | 0755u, 0,
                                 ssfl_hash_path(m->vpath), 2u, 0);
@@ -743,7 +1041,8 @@ static int32_t ssfl_stat_from_meta(const ssfl_fd_meta *m, ssfl_stat *st)
     return -EBADF;
 }
 
-static int32_t ssfl_stat_from_pathinfo(const ssfl_path_info *pi, ssfl_stat *st)
+static int32_t ssfl_stat_from_pathinfo(const ssfl_path_info *pi, bool follow,
+                                       ssfl_stat *st)
 {
     if (pi->kind == SSFL_VK_VDIR) {
         ssfl_fill_stat_full(st, kS_IFDIR | 0755u, 0,
@@ -756,24 +1055,15 @@ static int32_t ssfl_stat_from_pathinfo(const ssfl_path_info *pi, ssfl_stat *st)
         return 0;
     }
     if (pi->kind == SSFL_VK_REAL) {
-        int32_t sky_fd = -1;
-        int32_t rc = ssfl_vfs->open(pi->rpath, KMOD_VFS_O_RDONLY, &sky_fd);
-        if (rc == 0) {
-            uint64_t sz = 0;
-            ssfl_vfs->file_size(sky_fd, &sz);
-            ssfl_vfs->close(sky_fd);
-            ssfl_fill_stat_full(st, kS_IFREG | 0644u, (int64_t)sz,
-                                ssfl_hash_path(pi->vpath), 1u, 0);
-            return 0;
-        }
-        int32_t oe = rc < 0 ? (rc > -4096 ? rc : -EIO) : -rc;
-        rc = ssfl_real_dir_exists(pi->rpath);
-        if (rc == 0) {
+        int32_t rc = ssfl_fs_stat_rpath(pi->rpath, follow, st);
+        if (rc == 0) return 0;
+        /* 旧挂载适配器若没有元数据接口，退回按目录/文件大小合成。 */
+        if (ssfl_real_dir_exists(pi->rpath) == 0) {
             ssfl_fill_stat_full(st, kS_IFDIR | 0755u, 0,
                                 ssfl_hash_path(pi->vpath), 2u, 0);
             return 0;
         }
-        return oe;
+        return rc;
     }
     return -ENOENT;
 }
@@ -920,11 +1210,101 @@ static uint64_t ssfl_close_common(uint64_t fd_raw)
         }
         close_sky = !other;
     }
+    if (e->kind == SSFL_VK_PIPE)
+        ssfl_pipe_ref_locked(e->pipe_id, e->pipe_end, -1);
     ssfl_memset(e, 0, sizeof(*e));
     ssfl_unlock(fl);
     if (close_sky) ssfl_vfs->close(sky_fd);
     return 0;
 }
+
+static uint64_t ssfl_pipe_read_common(const ssfl_fd_meta *m, uint64_t ubuf,
+                                      uint64_t count)
+{
+    if (m->pipe_end != 0) return (uint64_t)(int64_t)-EBADF;
+    if (count == 0) return 0;
+    uint8_t kbuf[256];
+    uint64_t done = 0;
+    while (done < count) {
+        uint64_t want = count - done;
+        if (want > sizeof(kbuf)) want = sizeof(kbuf);
+        uint64_t got = 0;
+        for (;;) {
+            uint64_t fl = ssfl_lock();
+            ssfl_pipe *pp = (m->pipe_id >= 0 && m->pipe_id < kMaxPipes)
+                            ? &g_pipes[m->pipe_id] : nullptr;
+            if (!pp || !pp->used) {
+                ssfl_unlock(fl);
+                return done > 0 ? done : (uint64_t)(int64_t)-EBADF;
+            }
+            if (pp->count > 0) {
+                while (got < want && pp->count > 0) {
+                    kbuf[got++] = pp->data[pp->head];
+                    pp->head = (pp->head + 1u) % kPipeBufSize;
+                    pp->count--;
+                }
+                ssfl_unlock(fl);
+                break;
+            }
+            if (pp->writers <= 0) {
+                ssfl_unlock(fl);
+                if (done == 0) return 0;
+                return done;
+            }
+            bool nonblock = (m->flags & kLinuxO_NONBLOCK) != 0;
+            ssfl_unlock(fl);
+            if (nonblock) return done > 0 ? done : (uint64_t)(int64_t)-EAGAIN;
+            Schedule::Yield();
+        }
+        if (!ssfl_copy_to_user(ubuf + done, kbuf, got))
+            return done > 0 ? done : (uint64_t)(int64_t)-EFAULT;
+        done += got;
+        if (got < want) break;
+    }
+    return done;
+}
+
+static uint64_t ssfl_pipe_write_common(const ssfl_fd_meta *m, uint64_t ubuf,
+                                       uint64_t count)
+{
+    if (m->pipe_end != 1) return (uint64_t)(int64_t)-EBADF;
+    if (count == 0) return 0;
+    uint8_t kbuf[256];
+    uint64_t done = 0;
+    while (done < count) {
+        uint64_t want = count - done;
+        if (want > sizeof(kbuf)) want = sizeof(kbuf);
+        if (!ssfl_copy_from_user(kbuf, ubuf + done, want))
+            return done > 0 ? done : (uint64_t)(int64_t)-EFAULT;
+        uint64_t put = 0;
+        for (;;) {
+            uint64_t fl = ssfl_lock();
+            ssfl_pipe *pp = (m->pipe_id >= 0 && m->pipe_id < kMaxPipes)
+                            ? &g_pipes[m->pipe_id] : nullptr;
+            if (!pp || !pp->used || pp->readers <= 0) {
+                ssfl_unlock(fl);
+                return done > 0 ? done : (uint64_t)(int64_t)-EPIPE;
+            }
+            while (put < want && pp->count < kPipeBufSize) {
+                pp->data[pp->tail] = kbuf[put++];
+                pp->tail = (pp->tail + 1u) % kPipeBufSize;
+                pp->count++;
+            }
+            if (put > 0) {
+                ssfl_unlock(fl);
+                break;
+            }
+            bool nonblock = (m->flags & kLinuxO_NONBLOCK) != 0;
+            ssfl_unlock(fl);
+            if (nonblock) return done > 0 ? done : (uint64_t)(int64_t)-EAGAIN;
+            Schedule::Yield();
+        }
+        done += put;
+        if (put < want) break;
+    }
+    return done;
+}
+
 
 static uint64_t ssfl_read_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count)
 {
@@ -938,6 +1318,7 @@ static uint64_t ssfl_read_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count)
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.is_dir) return (uint64_t)(int64_t)-EISDIR;
 
+    if (m.kind == SSFL_VK_PIPE) return ssfl_pipe_read_common(&m, ubuf, count);
     if (m.kind == SSFL_VK_DEV_NULL) return 0;
     if (m.kind == SSFL_VK_DEV_ZERO) {
         uint8_t zeros[256];
@@ -1008,6 +1389,7 @@ static uint64_t ssfl_write_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count
     int32_t rc = ssfl_fd_snapshot(lfd, &m);
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.is_dir) return (uint64_t)(int64_t)-EBADF;
+    if (m.kind == SSFL_VK_PIPE) return ssfl_pipe_write_common(&m, ubuf, count);
     if (m.kind == SSFL_VK_DEV_NULL || m.kind == SSFL_VK_DEV_ZERO ||
         m.kind == SSFL_VK_DEV_URANDOM) {
         return count;
@@ -1125,43 +1507,47 @@ static uint64_t ssfl_fstat_common(uint64_t fd_raw, uint64_t ubuf)
     return 0;
 }
 
-static uint64_t ssfl_stat_common(uint64_t upath, int32_t dirfd, uint64_t ubuf,
-                                 bool follow)
+static int32_t ssfl_stat_path_internal(uint64_t upath, int32_t dirfd,
+                                       bool follow, ssfl_stat *st)
 {
     ssfl_path_info pi;
     int32_t rc = ssfl_resolve_info(upath, dirfd, &pi);
-    if (rc < 0) return (uint64_t)(int64_t)rc;
-    ssfl_stat st;
+    if (rc < 0) return rc;
     if (pi.kind == SSFL_VK_PROC_FD_LINK) {
         ssfl_fd_meta tm;
         rc = ssfl_proc_fd_meta(pi.proc_fd, &tm);
-        if (rc < 0) return (uint64_t)(int64_t)rc;
+        if (rc < 0) return rc;
         if (!follow) {
             size_t len = ssfl_strlen(tm.vpath);
-            ssfl_fill_stat_full(&st, kS_IFLNK | 0777u, (int64_t)len,
+            ssfl_fill_stat_full(st, kS_IFLNK | 0777u, (int64_t)len,
                                 ssfl_hash_path(pi.vpath), 1u, 0);
-        } else {
-            rc = ssfl_stat_from_meta(&tm, &st);
-            if (rc < 0) return (uint64_t)(int64_t)rc;
+            return 0;
         }
-    } else if (pi.kind == SSFL_VK_PROC_CWD_LINK) {
+        return ssfl_stat_from_meta(&tm, st);
+    }
+    if (pi.kind == SSFL_VK_PROC_CWD_LINK) {
         char cwd[kPathMax];
         ssfl_get_cwd_copy(ssfl_cur_pid(), cwd, sizeof(cwd));
         if (!follow) {
             size_t len = ssfl_strlen(cwd);
-            ssfl_fill_stat_full(&st, kS_IFLNK | 0777u, (int64_t)len,
+            ssfl_fill_stat_full(st, kS_IFLNK | 0777u, (int64_t)len,
                                 ssfl_hash_path(pi.vpath), 1u, 0);
-        } else {
-            ssfl_path_info ti;
-            rc = ssfl_classify_vpath(cwd, &ti);
-            if (rc < 0) return (uint64_t)(int64_t)rc;
-            rc = ssfl_stat_from_pathinfo(&ti, &st);
-            if (rc < 0) return (uint64_t)(int64_t)rc;
+            return 0;
         }
-    } else {
-        rc = ssfl_stat_from_pathinfo(&pi, &st);
-        if (rc < 0) return (uint64_t)(int64_t)rc;
+        ssfl_path_info ti;
+        rc = ssfl_classify_vpath(cwd, &ti);
+        if (rc < 0) return rc;
+        return ssfl_stat_from_pathinfo(&ti, true, st);
     }
+    return ssfl_stat_from_pathinfo(&pi, follow, st);
+}
+
+static uint64_t ssfl_stat_common(uint64_t upath, int32_t dirfd, uint64_t ubuf,
+                                 bool follow)
+{
+    ssfl_stat st;
+    int32_t rc = ssfl_stat_path_internal(upath, dirfd, follow, &st);
+    if (rc < 0) return (uint64_t)(int64_t)rc;
     if (!ssfl_copy_to_user(ubuf, &st, sizeof(st)))
         return (uint64_t)(int64_t)-EFAULT;
     return 0;
@@ -1335,41 +1721,38 @@ static uint64_t ssfl_getdent_common(uint64_t fd_raw, uint64_t ubuf, uint64_t cou
             kfree(kbuf);
             return (uint64_t)(int64_t)rc;
         }
-        ssfl_root_slash(rpath, sizeof(rpath));
-        ext4_dir *dir = (ext4_dir *)kmalloc(sizeof(ext4_dir));
-        if (!dir) {
+        uint8_t *store = (uint8_t *)kmalloc(kDirStoreSize);
+        if (!store) {
             kfree(kbuf);
             return (uint64_t)(int64_t)-ENOMEM;
         }
-        ssfl_memset(dir, 0, sizeof(*dir));
-        rc = ext4_dir_open(dir, rpath);
+        ssfl_memset(store, 0, kDirStoreSize);
+        uint32_t fst = KMOD_VFS_FST_EXT4;
+        rc = ssfl_fs_dir_open_raw(store, rpath, &fst);
         if (rc != 0) {
-            kfree(dir);
+            kfree(store);
             kfree(kbuf);
-            return rc > 0 ? (uint64_t)(int64_t)-rc : (uint64_t)(int64_t)rc;
+            return (uint64_t)(int64_t)rc;
         }
         uint32_t epos = 0;
         for (;;) {
-            const ext4_direntry *de = ext4_dir_entry_next(dir);
-            if (!de) break;
-            if (epos < m.dir_pos) { epos++; continue; }
-            if (de->inode == 0 || de->name_length == 0) { epos++; continue; }
-            const char *name = (const char *)de->name;
+            char name[256];
             size_t nlen = 0;
-            while (nlen < (size_t)de->name_length && nlen < 255u && name[nlen]) nlen++;
+            uint64_t ino = 0;
+            uint8_t dtype = 0;
+            if (!ssfl_fs_dir_next_raw(store, fst, name, sizeof(name),
+                                      &nlen, &ino, &dtype))
+                break;
+            if (epos < m.dir_pos) { epos++; continue; }
+            if (ino == 0 || nlen == 0) { epos++; continue; }
             uint32_t reclen = (uint32_t)((19u + nlen + 1u + 7u) & ~7u);
             if (used + reclen > count) break;
-            uint8_t dtype = 0;
-            if (de->inode_type == EXT4_DE_DIR) dtype = 4;
-            else if (de->inode_type == EXT4_DE_REG_FILE) dtype = 8;
-            else if (de->inode_type == EXT4_DE_SYMLINK) dtype = 10;
-            ssfl_fdrec_fill(kbuf + used, (uint64_t)de->inode, used + reclen,
-                            name, nlen, dtype);
+            ssfl_fdrec_fill(kbuf + used, ino, used + reclen, name, nlen, dtype);
             used += reclen;
             epos++;
         }
-        ext4_dir_close(dir);
-        kfree(dir);
+        ssfl_fs_dir_close_raw(store, fst);
+        kfree(store);
         pos = epos;
     } else {
         kfree(kbuf);
@@ -1398,9 +1781,9 @@ static uint64_t ssfl_mkdir_common(uint64_t upath, int32_t dirfd, uint64_t mode)
     if (pi.kind != SSFL_VK_REAL) return (uint64_t)(int64_t)-EEXIST;
     if (ssfl_streq(pi.vpath, "/mp") || ssfl_streq(pi.vpath, "/tmp"))
         return (uint64_t)(int64_t)-EEXIST;
-    rc = ext4_dir_mk(pi.rpath);
+    rc = ssfl_fs_dir_mk_rpath(pi.rpath);
     if (rc == 0) return 0;
-    return rc > 0 ? (uint64_t)(int64_t)-rc : (uint64_t)(int64_t)rc;
+    return (uint64_t)(int64_t)rc;
 }
 
 static uint64_t ssfl_chdir_common(uint64_t upath)
@@ -1499,6 +1882,14 @@ static uint64_t ssfl_readlink_common(uint64_t upath, int32_t dirfd,
         ssfl_strcpy_cap(target, sizeof(target), tm.vpath);
     } else if (pi.kind == SSFL_VK_PROC_CWD_LINK) {
         ssfl_get_cwd_copy(ssfl_cur_pid(), target, sizeof(target));
+    } else if (pi.kind == SSFL_VK_REAL) {
+        if (ssfl_fs_fstype(pi.rpath) != KMOD_VFS_FST_EXT4)
+            return (uint64_t)(int64_t)-EINVAL;
+        size_t got = 0;
+        int32_t lr = ext4_readlink(pi.rpath, target, sizeof(target), &got);
+        if (lr < 0) return (uint64_t)(int64_t)lr;
+        if (lr > 0) return (uint64_t)(int64_t)-lr;
+        target[got < sizeof(target) ? got : sizeof(target) - 1u] = '\0';
     } else {
         return (uint64_t)(int64_t)-EINVAL;
     }
@@ -1552,9 +1943,13 @@ static uint64_t ssfl_dup_common(uint64_t oldfd_raw, bool exact, int32_t target_f
     ne->flags = oe->flags;
     ne->path_len = oe->path_len;
     ne->dir_pos = oe->dir_pos;
+    ne->pipe_id = oe->pipe_id;
+    ne->pipe_end = oe->pipe_end;
     ne->kind = oe->kind;
     ne->vdir = oe->vdir;
     ssfl_memcpy(ne->path, oe->path, sizeof(ne->path));
+    if (ne->kind == SSFL_VK_PIPE)
+        ssfl_pipe_ref_locked(ne->pipe_id, ne->pipe_end, 1);
     ssfl_unlock(fl);
     return (uint64_t)newfd;
 }
@@ -1601,8 +1996,22 @@ static uint64_t ssfl_fcntl_common(uint64_t fd_raw, uint64_t cmd, uint64_t arg)
         ssfl_unlock(fl);
         return e ? (uint64_t)flags : (uint64_t)(int64_t)-EBADF;
     }
-    case 4u: /* F_SETFL */
+    case 4u: { /* F_SETFL */
+        if (lfd < 3 || lfd >= kMaxFd) return (uint64_t)(int64_t)-EBADF;
+        int32_t pid = ssfl_cur_pid();
+        if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
+        ssfl_fd_entry *e = ssfl_fd_locked(p, lfd);
+        if (!e) {
+            ssfl_unlock(fl);
+            return (uint64_t)(int64_t)-EBADF;
+        }
+        e->flags = (e->flags & ~kLinuxO_NONBLOCK) |
+                   ((uint32_t)arg & kLinuxO_NONBLOCK);
+        ssfl_unlock(fl);
         return 0;
+    }
     case 1030u: /* F_DUPFD_CLOEXEC */
         if ((int32_t)arg >= kMaxFd) return (uint64_t)(int64_t)-EINVAL;
         return ssfl_dup_common(fd_raw, false, (int32_t)arg);
@@ -1651,15 +2060,27 @@ static uint64_t ssfl_writev_common(uint64_t fd_raw, uint64_t iov_ptr,
     return total;
 }
 
+static uint64_t ssfl_munmap_common(uint64_t addr, uint64_t length);
+
 static uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
                                  uint64_t flags, uint64_t fd, uint64_t offset)
 {
     (void)addr; (void)prot;
     if (length == 0) return (uint64_t)(int64_t)-EINVAL;
-    if (!(flags & kMapAnonymous)) return (uint64_t)(int64_t)-ENOSYS;
     if (flags & kMapFixed) return (uint64_t)(int64_t)-ENOSYS;
-    if (fd != (uint64_t)-1 && fd != 0 && fd > 2) { /* 匿名映射可忽略 fd */ }
-    (void)offset;
+    if ((offset & 4095u) != 0) return (uint64_t)(int64_t)-EINVAL;
+
+    ssfl_fd_meta fm;
+    bool file_map = !(flags & kMapAnonymous);
+    if (file_map) {
+        if (fd == (uint64_t)-1 || fd >= (uint64_t)kMaxFd)
+            return (uint64_t)(int64_t)-EBADF;
+        int32_t rc = ssfl_fd_snapshot((int32_t)fd, &fm);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+        if (fm.kind != SSFL_VK_REAL || fm.sky_fd < 0 || fm.is_dir)
+            return (uint64_t)(int64_t)-EACCES;
+    }
+
     pagemap_t *pm = ssfl_pagemap();
     if (!pm) return (uint64_t)(int64_t)-EFAULT;
     uint64_t pages = (length + 4095u) / 4096u;
@@ -1671,6 +2092,98 @@ static uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
         VMM::VMA::AddRegion(pm, ret, pages, MM_READ | MM_WRITE | MM_USER);
     }
     spinlock_unlock(&pm->vma_lock);
+    if (!file_map) return ret;
+
+    uint64_t aligned_len = pages * 4096u;
+    uint8_t kbuf[256];
+    uint64_t done = 0;
+    uint64_t pos_tmp = 0;
+    int32_t rc = ssfl_vfs->seek(fm.sky_fd, offset, KMOD_VFS_SEEK_SET, &pos_tmp);
+    if (rc == 0) {
+        while (done < aligned_len) {
+            uint64_t want = aligned_len - done;
+            if (want > sizeof(kbuf)) want = sizeof(kbuf);
+            uint64_t got = 0;
+            int32_t rr = ssfl_vfs->read(fm.sky_fd, kbuf, want, &got);
+            if (rr > 0) { rc = -rr; break; }
+            if (rr < 0) { rc = rr; break; }
+            if (got == 0) break;
+            if (!ssfl_copy_to_user(ret + done, kbuf, got)) { rc = -EFAULT; break; }
+            done += got;
+            if (got < want) break;
+        }
+    }
+    if (rc < 0) {
+        ssfl_munmap_common(ret, aligned_len);
+        return (uint64_t)(int64_t)rc;
+    }
+    if (done < aligned_len) {
+        ssfl_memset(kbuf, 0, sizeof(kbuf));
+        while (done < aligned_len) {
+            uint64_t want = aligned_len - done;
+            if (want > sizeof(kbuf)) want = sizeof(kbuf);
+            if (!ssfl_copy_to_user(ret + done, kbuf, want)) {
+                ssfl_munmap_common(ret, aligned_len);
+                return (uint64_t)(int64_t)-EFAULT;
+            }
+            done += want;
+        }
+    }
+    return ret;
+}
+
+static uint64_t ssfl_mremap_common(uint64_t old_addr, uint64_t old_size,
+                                   uint64_t new_size, uint64_t flags,
+                                   uint64_t new_addr)
+{
+    (void)flags; (void)new_addr;
+    if (old_size == 0 || new_size == 0) return (uint64_t)(int64_t)-EINVAL;
+    if ((old_addr & 4095u) != 0) return (uint64_t)(int64_t)-EINVAL;
+    uint64_t old_pages = (old_size + 4095u) / 4096u;
+    uint64_t new_pages = (new_size + 4095u) / 4096u;
+    uint64_t old_len = old_pages * 4096u;
+    uint64_t new_len = new_pages * 4096u;
+    if (new_pages > (1u << 18)) return (uint64_t)(int64_t)-ENOMEM;
+    pagemap_t *pm = ssfl_pagemap();
+    if (!pm) return (uint64_t)(int64_t)-EFAULT;
+
+    if (new_pages <= old_pages) {
+        if (new_pages < old_pages) {
+            uint64_t rc = ssfl_munmap_common(old_addr + new_len, old_len - new_len);
+            if ((int64_t)rc < 0) return rc;
+        }
+        return old_addr;
+    }
+    uint64_t ret = (uint64_t)VMM::Alloc(pm, new_pages, true);
+    if (!ret) return (uint64_t)(int64_t)-ENOMEM;
+    spinlock_lock(&pm->vma_lock);
+    if (!VMM::VMA::FindRegion(pm, ret)) {
+        VMM::VMA::AddRegion(pm, ret, new_pages, MM_READ | MM_WRITE | MM_USER);
+    }
+    spinlock_unlock(&pm->vma_lock);
+    uint8_t kbuf[256];
+    uint64_t copied = 0;
+    while (copied < old_len) {
+        uint64_t chunk = old_len - copied;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        if (!ssfl_copy_from_user(kbuf, old_addr + copied, chunk) ||
+            !ssfl_copy_to_user(ret + copied, kbuf, chunk)) {
+            ssfl_munmap_common(ret, new_len);
+            return (uint64_t)(int64_t)-EFAULT;
+        }
+        copied += chunk;
+    }
+    ssfl_memset(kbuf, 0, sizeof(kbuf));
+    while (copied < new_len) {
+        uint64_t chunk = new_len - copied;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        if (!ssfl_copy_to_user(ret + copied, kbuf, chunk)) {
+            ssfl_munmap_common(ret, new_len);
+            return (uint64_t)(int64_t)-EFAULT;
+        }
+        copied += chunk;
+    }
+    ssfl_munmap_common(old_addr, old_len);
     return ret;
 }
 
@@ -2072,6 +2585,26 @@ static uint64_t ssfl_fork_common(void *frame)
         Schedule::Resume();
         return (uint64_t)(int64_t)-ENOMEM;
     }
+    /* 复制父进程 SSFL 逻辑 fd/umask/cwd，并增加管道引用计数。 */
+    int32_t parent_pid = ssfl_cur_pid();
+    if (parent_pid >= 0) {
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *pp = ssfl_proc_find_locked(parent_pid, false);
+        if (pp) {
+            ssfl_proc_state *cp = ssfl_proc_find_locked((int32_t)proc->id, true);
+            if (cp) {
+                *cp = *pp;
+                cp->pid = (int32_t)proc->id;
+                cp->used = 1;
+                for (int32_t i = 0; i < kMaxFd; i++) {
+                    if (cp->fds[i].used && cp->fds[i].kind == SSFL_VK_PIPE)
+                        ssfl_pipe_ref_locked(cp->fds[i].pipe_id,
+                                             cp->fds[i].pipe_end, 1);
+                }
+            }
+        }
+        ssfl_unlock(fl);
+    }
     Schedule::Resume();
     return proc->id;
 }
@@ -2235,9 +2768,284 @@ static uint64_t ssfl_mincore_common(uint64_t addr, uint64_t length, uint64_t vec
     return 0;
 }
 
-static uint64_t ssfl_statx_placeholder(void)
+static int32_t ssfl_real_path_of(uint64_t upath, int32_t dirfd, char *out,
+                                 uint32_t cap)
 {
-    return (uint64_t)(int64_t)-ENOSYS;
+    ssfl_path_info pi;
+    int32_t rc = ssfl_resolve_info(upath, dirfd, &pi);
+    if (rc < 0) return rc;
+    if (pi.kind != SSFL_VK_REAL) return -ENOENT;
+    ssfl_strcpy_cap(out, cap, pi.rpath);
+    return 0;
+}
+
+static int32_t ssfl_real_path_of_meta(const ssfl_fd_meta *m, char *out,
+                                      uint32_t cap)
+{
+    if (!m || m->kind != SSFL_VK_REAL || m->sky_fd < 0) return -EBADF;
+    return ssfl_vpath_to_rpath(m->vpath, out, cap);
+}
+
+static uint64_t ssfl_statx_common(uint64_t dirfd_raw, uint64_t upath_raw,
+                                  uint64_t flags, uint64_t mask, uint64_t ubuf)
+{
+    (void)mask;
+    if (ubuf == 0) return (uint64_t)(int64_t)-EFAULT;
+    ssfl_stat st;
+    ssfl_memset(&st, 0, sizeof(st));
+    char path[kPathMax];
+    path[0] = '\0';
+    int32_t rc;
+    uint32_t uflags = (uint32_t)flags;
+    bool empty_path = false;
+    if (upath_raw != 0) {
+        rc = ssfl_user_cstr(path, sizeof(path), upath_raw);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+        empty_path = (path[0] == '\0');
+    } else {
+        empty_path = true;
+    }
+    if (empty_path) {
+        if (!(uflags & 0x1000u)) return (uint64_t)(int64_t)-ENOENT; /* AT_EMPTY_PATH */
+        int32_t dfd = (int32_t)dirfd_raw;
+        if (dfd < 3) return (uint64_t)(int64_t)-EBADF;
+        ssfl_fd_meta m;
+        rc = ssfl_fd_snapshot(dfd, &m);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+        rc = ssfl_stat_from_meta(&m, &st);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+    } else {
+        bool follow = (uflags & 0x100u) == 0; /* AT_SYMLINK_NOFOLLOW */
+        rc = ssfl_stat_path_internal(upath_raw, (int32_t)dirfd_raw, follow, &st);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+    }
+    ssfl_statx sx;
+    ssfl_memset(&sx, 0, sizeof(sx));
+    sx.stx_mask = 0x7ffu;
+    sx.stx_blksize = (uint32_t)st.st_blksize;
+    sx.stx_nlink = (uint32_t)st.st_nlink;
+    sx.stx_uid = st.st_uid;
+    sx.stx_gid = st.st_gid;
+    sx.stx_mode = (uint16_t)st.st_mode;
+    sx.stx_ino = st.st_ino;
+    sx.stx_size = (uint64_t)st.st_size;
+    sx.stx_blocks = st.st_blocks;
+    sx.stx_atime.tv_sec = st.st_atime;
+    sx.stx_mtime.tv_sec = st.st_mtime;
+    sx.stx_ctime.tv_sec = st.st_ctime;
+    sx.stx_btime.tv_sec = st.st_ctime;
+    sx.stx_rdev_major = (uint32_t)((st.st_rdev >> 8) & 0xffu);
+    sx.stx_rdev_minor = (uint32_t)(st.st_rdev & 0xffu);
+    if (!ssfl_copy_to_user(ubuf, &sx, sizeof(sx)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+static uint64_t ssfl_openat2_common(uint64_t dirfd_raw, uint64_t upath_raw,
+                                    uint64_t how_ptr, uint64_t how_size)
+{
+    if (how_size < 24u) return (uint64_t)(int64_t)-EINVAL;
+    if (how_ptr == 0) return (uint64_t)(int64_t)-EFAULT;
+    uint64_t how[3];
+    if (!ssfl_copy_from_user(how, how_ptr, sizeof(how)))
+        return (uint64_t)(int64_t)-EFAULT;
+    if (how_size > 24u) {
+        uint8_t extra[8];
+        for (uint64_t off = 24u; off < how_size; off += sizeof(extra)) {
+            uint64_t chunk = how_size - off;
+            if (chunk > sizeof(extra)) chunk = sizeof(extra);
+            if (!ssfl_copy_from_user(extra, how_ptr + off, chunk))
+                return (uint64_t)(int64_t)-EFAULT;
+            for (uint64_t i = 0; i < chunk; i++) {
+                if (extra[i] != 0) return (uint64_t)(int64_t)-EINVAL;
+            }
+        }
+    }
+    if (how[2] != 0) return (uint64_t)(int64_t)-EINVAL;
+    return (uint64_t)(int64_t)ssfl_open_common(upath_raw, (int32_t)dirfd_raw,
+                                               how[0], how[1]);
+}
+
+static uint64_t ssfl_unlink_common(uint64_t upath, int32_t dirfd, bool is_dir)
+{
+    char rp[kPathMax];
+    int32_t rc = ssfl_real_path_of(upath, dirfd, rp, sizeof(rp));
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    uint32_t fst = ssfl_fs_fstype(rp);
+    if (fst == KMOD_VFS_FST_FATFS)
+        rc = is_dir ? fatfs_rmdir(rp) : fatfs_unlink(rp);
+    else
+        rc = is_dir ? ext4_rmdir(rp) : ext4_unlink(rp);
+    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+}
+
+static uint64_t ssfl_rename_common(uint64_t olddir_raw, uint64_t oldpath,
+                                   uint64_t newdir_raw, uint64_t newpath,
+                                   uint64_t flags)
+{
+    if (flags != 0) return (uint64_t)(int64_t)-EINVAL;
+    char op[kPathMax], np[kPathMax];
+    int32_t rc = ssfl_real_path_of(oldpath, (int32_t)olddir_raw, op, sizeof(op));
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    rc = ssfl_real_path_of(newpath, (int32_t)newdir_raw, np, sizeof(np));
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    uint32_t fst = ssfl_fs_fstype(op);
+    if (fst != ssfl_fs_fstype(np)) return (uint64_t)(int64_t)-EXDEV;
+    if (fst == KMOD_VFS_FST_FATFS) rc = fatfs_rename(op, np);
+    else rc = ext4_rename(op, np);
+    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+}
+
+static uint64_t ssfl_link_common(uint64_t oldpath, uint64_t newpath,
+                                 int32_t newdir, bool symlink, uint64_t target)
+{
+    char np[kPathMax];
+    int32_t rc = ssfl_real_path_of(newpath, newdir, np, sizeof(np));
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (ssfl_fs_fstype(np) == KMOD_VFS_FST_FATFS)
+        return (uint64_t)(int64_t)-ENOSYS;
+    if (symlink) {
+        char tgt[kPathMax];
+        rc = ssfl_user_cstr(tgt, sizeof(tgt), target);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+        rc = ext4_symlink(tgt, np);
+    } else {
+        char op[kPathMax];
+        rc = ssfl_real_path_of(oldpath, kAT_FDCWD, op, sizeof(op));
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+        rc = ext4_link(op, np);
+    }
+    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+}
+
+static uint64_t ssfl_truncate_common(uint64_t upath, int32_t dirfd, int64_t len)
+{
+    if (len < 0) return (uint64_t)(int64_t)-EINVAL;
+    char rp[kPathMax];
+    int32_t rc = ssfl_real_path_of(upath, dirfd, rp, sizeof(rp));
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (ssfl_fs_fstype(rp) == KMOD_VFS_FST_FATFS) {
+        if ((uint64_t)len > 0xffffffffull) return (uint64_t)(int64_t)-EFBIG;
+        rc = fatfs_truncate(rp, (uint32_t)len);
+    } else {
+        rc = ext4_truncate(rp, (uint64_t)len);
+    }
+    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+}
+
+static uint64_t ssfl_ftruncate_common(uint64_t fd_raw, int64_t len)
+{
+    if (len < 0) return (uint64_t)(int64_t)-EINVAL;
+    ssfl_fd_meta m;
+    int32_t rc = ssfl_fd_snapshot((int32_t)fd_raw, &m);
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (m.is_dir) return (uint64_t)(int64_t)-EISDIR;
+    char rp[kPathMax];
+    rc = ssfl_real_path_of_meta(&m, rp, sizeof(rp));
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (ssfl_fs_fstype(rp) == KMOD_VFS_FST_FATFS) {
+        if ((uint64_t)len > 0xffffffffull) return (uint64_t)(int64_t)-EFBIG;
+        rc = fatfs_truncate(rp, (uint32_t)len);
+    } else {
+        rc = ext4_truncate(rp, (uint64_t)len);
+    }
+    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+}
+
+static uint64_t ssfl_chmod_common(uint64_t upath, int32_t dirfd, uint64_t mode,
+                                  uint64_t fd_raw, bool by_fd)
+{
+    char rp[kPathMax];
+    int32_t rc;
+    if (by_fd) {
+        ssfl_fd_meta m;
+        rc = ssfl_fd_snapshot((int32_t)fd_raw, &m);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+        rc = ssfl_real_path_of_meta(&m, rp, sizeof(rp));
+    } else {
+        rc = ssfl_real_path_of(upath, dirfd, rp, sizeof(rp));
+    }
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (ssfl_fs_fstype(rp) == KMOD_VFS_FST_FATFS) return 0;
+    rc = ext4_chmod(rp, (uint32_t)mode & 07777u);
+    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+}
+
+static uint64_t ssfl_chown_common(uint64_t upath, int32_t dirfd, uint64_t uid,
+                                  uint64_t gid, uint64_t fd_raw, bool by_fd)
+{
+    char rp[kPathMax];
+    int32_t rc;
+    if (by_fd) {
+        ssfl_fd_meta m;
+        rc = ssfl_fd_snapshot((int32_t)fd_raw, &m);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+        rc = ssfl_real_path_of_meta(&m, rp, sizeof(rp));
+    } else {
+        rc = ssfl_real_path_of(upath, dirfd, rp, sizeof(rp));
+    }
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (ssfl_fs_fstype(rp) == KMOD_VFS_FST_FATFS) return 0;
+    rc = ext4_chown(rp, (uint32_t)uid, (uint32_t)gid);
+    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+}
+
+static uint64_t ssfl_utimens_common(uint64_t upath, int32_t dirfd,
+                                    uint64_t times_ptr)
+{
+    char rp[kPathMax];
+    int32_t rc = ssfl_real_path_of(upath, dirfd, rp, sizeof(rp));
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    uint64_t atime = ssfl_now_ms() / 1000u;
+    uint64_t mtime = atime;
+    if (times_ptr) {
+        int64_t ts[4];
+        if (!ssfl_copy_from_user(ts, times_ptr, sizeof(ts)))
+            return (uint64_t)(int64_t)-EFAULT;
+        if (ts[0] >= 0) atime = (uint64_t)(ts[0] / 1000000000ll);
+        if (ts[2] >= 0) mtime = (uint64_t)(ts[2] / 1000000000ll);
+    }
+    if (ssfl_fs_fstype(rp) == KMOD_VFS_FST_FATFS)
+        rc = fatfs_utime(rp, atime, mtime);
+    else
+        rc = ext4_utimens(rp, atime, mtime);
+    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+}
+
+static uint64_t ssfl_pipe_sys_common(uint64_t a0, uint64_t flags, bool pipe2)
+{
+    return ssfl_pipe_common(a0, pipe2 ? flags : 0);
+}
+
+/* execve：复用 syscall_proc 的既有 sys_load/sys_launch，不引入新内核槽位。 */
+static uint64_t ssfl_execve_common(uint64_t upath, uint64_t argv, uint64_t envp)
+{
+    uint64_t r = sys_load(upath, argv, envp, 0, 0, 0, nullptr);
+    if ((int64_t)r < 0) return r;
+    int32_t child = (int32_t)r;
+    uint64_t lr = sys_launch((uint64_t)child, 0, 0, 0, 0, 0, nullptr);
+    if ((int64_t)lr < 0) return lr;
+    for (uint64_t i = 0; i < 20000000ull; i++) {
+        int32_t cpid = 0, code = 0;
+        if (Schedule::ConsumeChildExitEvent(&cpid, &code)) {
+            if (cpid == child) {
+                Schedule::Exit(code & 0xff);
+                return 0;
+            }
+        } else {
+            Schedule::Yield();
+        }
+    }
+    return (uint64_t)(int64_t)-ETIMEDOUT;
+}
+
+static uint64_t ssfl_clone_common(uint64_t flags, uint64_t stack,
+                                  uint64_t ptid, uint64_t ctid, uint64_t tls,
+                                  void *frame)
+{
+    (void)stack; (void)ptid; (void)ctid; (void)tls;
+    if (flags & 0x100u) return (uint64_t)(int64_t)-ENOSYS; /* CLONE_VM */
+    return ssfl_fork_common(frame);
 }
 
 /* 已接入分发分支的 Linux 号清单（含完整语义、简化语义与兼容桩）；init 时打印计数。 */
@@ -2277,6 +3085,11 @@ static const uint16_t g_supported_nrs[] = {
     SSFL_NR_getcpu, SSFL_NR_getrandom,
     SSFL_NR_sched_getaffinity, SSFL_NR_sched_setaffinity,
     SSFL_NR_faccessat,
+    SSFL_NR_statx, SSFL_NR_openat2, SSFL_NR_pipe, SSFL_NR_pipe2,
+    SSFL_NR_execve, SSFL_NR_clone, SSFL_NR_rename, SSFL_NR_renameat,
+    SSFL_NR_renameat2, SSFL_NR_unlink, SSFL_NR_unlinkat, SSFL_NR_rmdir,
+    SSFL_NR_link, SSFL_NR_linkat, SSFL_NR_symlink, SSFL_NR_symlinkat,
+    SSFL_NR_truncate, SSFL_NR_ftruncate, SSFL_NR_mremap,
 };
 static const uint32_t g_supported_count =
     (uint32_t)(sizeof(g_supported_nrs) / sizeof(g_supported_nrs[0]));
@@ -2296,7 +3109,6 @@ extern "C" uint64_t ssfl_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
                                   uint64_t a2, uint64_t a3, uint64_t a4,
                                   uint64_t a5, void *frame)
 {
-    (void)ssfl_statx_placeholder;
     if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
         return (uint64_t)(int64_t)-ENOSYS;
 
@@ -2310,7 +3122,7 @@ extern "C" uint64_t ssfl_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
     case SSFL_NR_openat:
         return (uint64_t)(int64_t)ssfl_open_common(a1, (int32_t)a0, a2, a3);
     case SSFL_NR_openat2:
-        return (uint64_t)(int64_t)-ENOSYS;
+        return ssfl_openat2_common(a0, a1, a2, a3);
     case SSFL_NR_creat:
         return (uint64_t)(int64_t)ssfl_open_common(
             a0, kAT_FDCWD, kLinuxO_WRONLY | kLinuxO_CREAT | kLinuxO_TRUNC, a1);
@@ -2330,7 +3142,7 @@ extern "C" uint64_t ssfl_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
     case SSFL_NR_readlinkat:
         return ssfl_readlink_common(a1, (int32_t)a0, a2, a3);
     case SSFL_NR_statx:
-        return (uint64_t)(int64_t)-ENOSYS;
+        return ssfl_statx_common(a0, a1, a2, a3, a4);
     case SSFL_NR_access:
         return ssfl_access_common(a0, kAT_FDCWD);
     case SSFL_NR_faccessat:
@@ -2382,6 +3194,8 @@ extern "C" uint64_t ssfl_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
         return ssfl_mprotect_common(a0, a1, a2);
     case SSFL_NR_munmap:
         return ssfl_munmap_common(a0, a1);
+    case SSFL_NR_mremap:
+        return ssfl_mremap_common(a0, a1, a2, a3, a4);
     case SSFL_NR_msync:
     case SSFL_NR_madvise:
     case SSFL_NR_mlock:
@@ -2455,6 +3269,7 @@ extern "C" uint64_t ssfl_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
     case SSFL_NR_fork:
     case SSFL_NR_vfork:
         return ssfl_fork_common(frame);
+
     case SSFL_NR_exit:
         return ssfl_exit_common(a0);
     case SSFL_NR_exit_group:
@@ -2531,36 +3346,62 @@ extern "C" uint64_t ssfl_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
     case SSFL_NR_sigaltstack:
         return ssfl_sigaltstack_common(a0, a1);
     case SSFL_NR_chmod:
+        return ssfl_chmod_common(a0, kAT_FDCWD, a1, 0, false);
     case SSFL_NR_fchmod:
+        return ssfl_chmod_common(0, kAT_FDCWD, a1, a0, true);
     case SSFL_NR_chown:
-    case SSFL_NR_fchown:
     case SSFL_NR_lchown:
+        return ssfl_chown_common(a0, kAT_FDCWD, a1, a2, 0, false);
+    case SSFL_NR_fchown:
+        return ssfl_chown_common(0, kAT_FDCWD, a1, a2, a0, true);
     case SSFL_NR_utime:
+        return ssfl_utimens_common(a0, kAT_FDCWD, a1);
     case SSFL_NR_utimes:
+        return ssfl_utimens_common(a0, kAT_FDCWD, a1);
     case SSFL_NR_futimesat:
+        return ssfl_utimens_common(a1, (int32_t)a0, a2);
     case SSFL_NR_utimensat:
-        return 0;
+        return ssfl_utimens_common(a1, (int32_t)a0, a2);
     case SSFL_NR_fadvise64:
     case SSFL_NR_readahead:
     case SSFL_NR_fallocate:
         return 0;
-    case SSFL_NR_epoll_create:
     case SSFL_NR_pipe:
+        return ssfl_pipe_sys_common(a0, 0, false);
     case SSFL_NR_pipe2:
-    case SSFL_NR_socket:
+        return ssfl_pipe_sys_common(a0, a1, true);
     case SSFL_NR_execve:
+        return ssfl_execve_common(a0, a1, a2);
     case SSFL_NR_clone:
-    case SSFL_NR_clone3:
+        return ssfl_clone_common(a0, a1, a2, a3, a4, frame);
     case SSFL_NR_rename:
+        return ssfl_rename_common(kAT_FDCWD, a0, kAT_FDCWD, a1, 0);
     case SSFL_NR_renameat:
+        return ssfl_rename_common(a0, a1, a2, a3, 0);
     case SSFL_NR_unlink:
+        return ssfl_unlink_common(a0, kAT_FDCWD, false);
     case SSFL_NR_unlinkat:
+        return ssfl_unlink_common(a1, (int32_t)a0,
+                                  ((uint32_t)a2 & 0x200u) != 0); /* AT_REMOVEDIR */
     case SSFL_NR_rmdir:
+        return ssfl_unlink_common(a0, kAT_FDCWD, true);
     case SSFL_NR_link:
+        return ssfl_link_common(a0, a1, kAT_FDCWD, false, 0);
+    case SSFL_NR_linkat:
+        return ssfl_link_common(a1, a2, (int32_t)a3, false, 0);
     case SSFL_NR_symlink:
+        return ssfl_link_common(0, a1, kAT_FDCWD, true, a0);
+    case SSFL_NR_symlinkat:
+        return ssfl_link_common(0, a2, (int32_t)a1, true, a0);
     case SSFL_NR_truncate:
+        return ssfl_truncate_common(a0, kAT_FDCWD, (int64_t)a1);
     case SSFL_NR_ftruncate:
-    case SSFL_NR_mremap:
+        return ssfl_ftruncate_common(a0, (int64_t)a1);
+    case SSFL_NR_renameat2:
+        return ssfl_rename_common(a0, a1, a2, a3, a4);
+    case SSFL_NR_epoll_create:
+    case SSFL_NR_socket:
+    case SSFL_NR_clone3:
     case SSFL_NR_mbind:
     case SSFL_NR_io_uring_setup:
     default:

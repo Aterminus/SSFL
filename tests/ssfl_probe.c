@@ -551,6 +551,235 @@ static int run(void)
     r = (long)ssfl_linux_call(SSFL_NR_writev, 1, (uint64_t)&iov, 1, 0, 0, 0);
     check("writev_stdout", r == 22, r);
 
+    /* 10) 本轮补全的系统调用：statx/openat2/管道/元数据/硬链接/符号链接/重映射/文件映射 */
+    {
+        unsigned char stx[256];
+        for (int i = 0; i < 256; i++) stx[i] = 0;
+        r = (long)ssfl_linux_call(SSFL_NR_statx, (uint64_t)(int64_t)-100,
+                                  (uint64_t)"/mp/README.md", 0, 0x7ffu,
+                                  (uint64_t)stx, 0);
+        uint32_t stx_mode = (uint32_t)stx[28] | ((uint32_t)stx[29] << 8);
+        uint64_t stx_size = 0;
+        for (int i = 0; i < 8; i++) stx_size |= (uint64_t)stx[40 + i] << (8 * i);
+        check("statx_readme", r == 0 && (stx_mode & 0170000u) == 0100000u &&
+              stx_size > 0, (long)stx_size);
+    }
+    {
+        struct { uint64_t flags, mode, resolve; } how = {0, 0, 0};
+        r = (long)ssfl_linux_call(SSFL_NR_openat2, (uint64_t)(int64_t)-100,
+                                  (uint64_t)"/mp/README.md",
+                                  (uint64_t)&how, sizeof(how), 0, 0);
+        check("openat2_readme", r >= 3, r);
+        if (r >= 3) (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)r, 0, 0, 0, 0, 0);
+    }
+    {
+        int32_t pfds[2] = {-1, -1};
+        r = (long)ssfl_linux_call(SSFL_NR_pipe2, (uint64_t)pfds, 0x800u,
+                                  0, 0, 0, 0);
+        long wr = -1, rd = -1, wr2 = -1, rdx = -1, fl = -1, eof = -1;
+        char pb[8], xb[2];
+        if (r == 0 && pfds[0] >= 3 && pfds[1] >= 3) {
+            wr = (long)ssfl_linux_call(SSFL_NR_write, (uint64_t)pfds[1],
+                                       (uint64_t)"pipe-ok", 7, 0, 0, 0);
+            rd = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)pfds[0],
+                                       (uint64_t)pb, 7, 0, 0, 0);
+            fl = (long)ssfl_linux_call(SSFL_NR_fcntl, (uint64_t)pfds[0], 3,
+                                       0, 0, 0, 0);
+            wr2 = (long)ssfl_linux_call(SSFL_NR_write, (uint64_t)pfds[1],
+                                        (uint64_t)"x", 1, 0, 0, 0);
+            rdx = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)pfds[0],
+                                        (uint64_t)xb, 1, 0, 0, 0);
+            (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)pfds[1], 0, 0, 0, 0, 0);
+            eof = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)pfds[0],
+                                        (uint64_t)xb, 1, 0, 0, 0);
+            (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)pfds[0], 0, 0, 0, 0, 0);
+        }
+        int pb_ok = (rd == 7);
+        for (int i = 0; i < 7 && pb_ok; i++) if (pb[i] != "pipe-ok"[i]) pb_ok = 0;
+        check("pipe2_nonblock_eof", r == 0 && wr == 7 && rd == 7 && pb_ok &&
+              wr2 == 1 && rdx == 1 && (fl & 0x800) != 0 && eof == 0, rd);
+    }
+    {
+        /* fork 继承逻辑 fd 表：子进程往管道写一个字节，父进程读回并回收退出事件 */
+        int32_t pfds[2] = {-1, -1};
+        long fr = (long)ssfl_linux_call(SSFL_NR_pipe2, (uint64_t)pfds, 0x800u,
+                                        0, 0, 0, 0);
+        if (fr == 0 && pfds[0] >= 3 && pfds[1] >= 3) {
+            long fp = (long)ssfl_linux_call(SSFL_NR_fork, 0, 0, 0, 0, 0, 0);
+            if (fp == 0) {
+                (void)ssfl_linux_call(SSFL_NR_write, (uint64_t)pfds[1],
+                                      (uint64_t)"C", 1, 0, 0, 0);
+                (void)ssfl_linux_call(SSFL_NR_exit, 7, 0, 0, 0, 0, 0);
+                for (;;) { }
+            }
+            (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)pfds[1], 0, 0, 0, 0, 0);
+            char ch = 0;
+            long got = -11;
+            for (int i = 0; i < 200000 && got == -11; i++) {
+                got = (long)ssfl_linux_call(SSFL_NR_read, (uint64_t)pfds[0],
+                                            (uint64_t)&ch, 1, 0, 0, 0);
+                if (got == -11) (void)ssfl_linux_call(SSFL_NR_sched_yield, 0, 0, 0, 0, 0, 0);
+            }
+            int32_t status = -1;
+            long wpid = -1;
+            if (fp > 0) {
+                for (int i = 0; i < 200000; i++) {
+                    wpid = (long)ssfl_linux_call(SSFL_NR_wait4, (uint64_t)fp,
+                                                 (uint64_t)&status, 0, 0, 0, 0);
+                    if (wpid != -1 && wpid != 0) break;
+                    (void)ssfl_linux_call(SSFL_NR_sched_yield, 0, 0, 0, 0, 0, 0);
+                }
+            }
+            (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)pfds[0], 0, 0, 0, 0, 0);
+            check("fork_pipe_inherit_wait", fp > 0 && got == 1 && ch == 'C' &&
+                  wpid == fp && ((status >> 8) & 0xff) == 7, wpid);
+        } else {
+            check("fork_pipe_inherit_wait", 0, fr);
+        }
+    }
+    {
+        long mf = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                        (uint64_t)"/mp/ssfl_probe_meta.tmp",
+                                        0x242u, 0644, 0, 0);
+        long tw = -1, ftr = -1, tr = -1, ch = -1, ow = -1, ut = -1;
+        if (mf >= 3) {
+            tw = (long)ssfl_linux_call(SSFL_NR_write, (uint64_t)mf,
+                                       (uint64_t)"0123456789ab", 12, 0, 0, 0);
+            ftr = (long)ssfl_linux_call(SSFL_NR_ftruncate, (uint64_t)mf,
+                                        5, 0, 0, 0, 0);
+            struct linux_statx ms;
+            (void)ssfl_linux_call(SSFL_NR_fstat, (uint64_t)mf, (uint64_t)&ms,
+                                  0, 0, 0, 0);
+            if (ms.st_size != 5) ftr = -999;
+            (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)mf, 0, 0, 0, 0, 0);
+            tr = (long)ssfl_linux_call(SSFL_NR_truncate,
+                                       (uint64_t)"/mp/ssfl_probe_meta.tmp",
+                                       2, 0, 0, 0, 0);
+            ch = (long)ssfl_linux_call(SSFL_NR_chmod,
+                                       (uint64_t)"/mp/ssfl_probe_meta.tmp",
+                                       0600, 0, 0, 0, 0);
+            ow = (long)ssfl_linux_call(SSFL_NR_chown,
+                                       (uint64_t)"/mp/ssfl_probe_meta.tmp",
+                                       0, 0, 0, 0, 0);
+            struct linux_ts uts2[2] = {{1700000000ll, 0}, {1700000001ll, 0}};
+            ut = (long)ssfl_linux_call(SSFL_NR_utimensat,
+                                       (uint64_t)(int64_t)-100,
+                                       (uint64_t)"/mp/ssfl_probe_meta.tmp",
+                                       (uint64_t)uts2, 0, 0, 0);
+            struct linux_statx ms2;
+            long sr = (long)ssfl_linux_call(SSFL_NR_stat,
+                                            (uint64_t)"/mp/ssfl_probe_meta.tmp",
+                                            (uint64_t)&ms2, 0, 0, 0, 0);
+            if (sr != 0 || ms2.st_size != 2 || (ms2.st_mode & 0777u) != 0600u)
+                ut = -999;
+        }
+        check("truncate_chmod_chown_utimens", tw == 12 && ftr == 0 && tr == 0 &&
+              ch == 0 && ow == 0 && ut == 0, ut);
+
+        long af = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                        (uint64_t)"/mp/ssfl_probe_link_a",
+                                        0x242u, 0644, 0, 0);
+        if (af >= 3) (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)af, 0, 0, 0, 0, 0);
+        long hlk = (long)ssfl_linux_call(SSFL_NR_link,
+                                          (uint64_t)"/mp/ssfl_probe_link_a",
+                                          (uint64_t)"/mp/ssfl_probe_link_b",
+                                          0, 0, 0, 0);
+        struct linux_statx la, lb;
+        long sa = (long)ssfl_linux_call(SSFL_NR_stat,
+                                        (uint64_t)"/mp/ssfl_probe_link_a",
+                                        (uint64_t)&la, 0, 0, 0, 0);
+        long sb = (long)ssfl_linux_call(SSFL_NR_stat,
+                                        (uint64_t)"/mp/ssfl_probe_link_b",
+                                        (uint64_t)&lb, 0, 0, 0, 0);
+        check("link_same_inode", hlk == 0 && sa == 0 && sb == 0 &&
+              la.st_ino == lb.st_ino && la.st_nlink == 2, hlk);
+        long slk = (long)ssfl_linux_call(SSFL_NR_symlink,
+                                          (uint64_t)"ssfl_probe_link_a",
+                                          (uint64_t)"/mp/ssfl_probe_sym",
+                                          0, 0, 0, 0);
+        char lbuf[64];
+        long rlr = (long)ssfl_linux_call(SSFL_NR_readlink,
+                                          (uint64_t)"/mp/ssfl_probe_sym",
+                                          (uint64_t)lbuf, sizeof(lbuf), 0, 0, 0);
+        int symok = (rlr == 17);
+        if (symok) { lbuf[17] = 0; symok = str_eq(lbuf, "ssfl_probe_link_a"); }
+        check("symlink_readlink", slk == 0 && symok, rlr);
+        long rn = (long)ssfl_linux_call(SSFL_NR_rename,
+                                         (uint64_t)"/mp/ssfl_probe_meta.tmp",
+                                         (uint64_t)"/mp/ssfl_probe_meta2.tmp",
+                                         0, 0, 0, 0);
+        struct linux_statx m2;
+        long s2 = (long)ssfl_linux_call(SSFL_NR_stat,
+                                         (uint64_t)"/mp/ssfl_probe_meta2.tmp",
+                                         (uint64_t)&m2, 0, 0, 0, 0);
+        check("rename_file", rn == 0 && s2 == 0 && m2.st_size == 2, rn);
+        long u1 = (long)ssfl_linux_call(SSFL_NR_unlink,
+                                         (uint64_t)"/mp/ssfl_probe_meta2.tmp",
+                                         0, 0, 0, 0, 0);
+        long u2 = (long)ssfl_linux_call(SSFL_NR_unlink,
+                                         (uint64_t)"/mp/ssfl_probe_sym",
+                                         0, 0, 0, 0, 0);
+        long u3 = (long)ssfl_linux_call(SSFL_NR_unlink,
+                                         (uint64_t)"/mp/ssfl_probe_link_b",
+                                         0, 0, 0, 0, 0);
+        long u4 = (long)ssfl_linux_call(SSFL_NR_unlink,
+                                         (uint64_t)"/mp/ssfl_probe_link_a",
+                                         0, 0, 0, 0, 0);
+        long u5 = (long)ssfl_linux_call(SSFL_NR_rmdir,
+                                         (uint64_t)"/mp/ssfl_probe_dir",
+                                         0, 0, 0, 0, 0);
+        long gone = (long)ssfl_linux_call(SSFL_NR_stat,
+                                           (uint64_t)"/mp/ssfl_probe_meta2.tmp",
+                                           (uint64_t)&m2, 0, 0, 0, 0);
+        check("unlink_rmdir_cleanup", u1 == 0 && u2 == 0 && u3 == 0 &&
+              u4 == 0 && u5 == 0 && gone == -2, gone);
+    }
+    {
+        long mp = (long)ssfl_linux_call(SSFL_NR_mmap, 0, 4096, 3, 0x22u,
+                                        (uint64_t)-1, 0);
+        int ok = 0;
+        if (mp > 0) {
+            volatile unsigned char *p = (volatile unsigned char *)(uint64_t)mp;
+            p[0] = 0x5a;
+            p[4095] = 0xa5;
+            long m2 = (long)ssfl_linux_call(SSFL_NR_mremap, (uint64_t)mp,
+                                            4096, 8192, 0, 0, 0);
+            if (m2 > 0) {
+                volatile unsigned char *q = (volatile unsigned char *)(uint64_t)m2;
+                ok = (q[0] == 0x5a && q[4095] == 0xa5 && q[4096] == 0);
+                long m3 = (long)ssfl_linux_call(SSFL_NR_mremap, (uint64_t)m2,
+                                                8192, 4096, 0, 0, 0);
+                if (m3 > 0) (void)ssfl_linux_call(SSFL_NR_munmap, (uint64_t)m3,
+                                                  4096, 0, 0, 0, 0);
+                else ok = 0;
+            }
+        }
+        check("mremap_grow_shrink", ok, mp);
+    }
+    {
+        long ff = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                        (uint64_t)"/mp/README.md", 0, 0, 0, 0);
+        int ok = 0;
+        if (ff >= 3) {
+            long mp = (long)ssfl_linux_call(SSFL_NR_mmap, 0, 4096, 3, 0x02u,
+                                            (uint64_t)ff, 0);
+            if (mp > 0) {
+                char rb[8];
+                long pr = (long)ssfl_linux_call(SSFL_NR_pread64, (uint64_t)ff,
+                                                (uint64_t)rb, 8, 0, 0, 0);
+                if (pr == 8) {
+                    ok = 1;
+                    volatile unsigned char *q = (volatile unsigned char *)(uint64_t)mp;
+                    for (int i = 0; i < 8; i++) if (q[i] != (unsigned char)rb[i]) ok = 0;
+                }
+                (void)ssfl_linux_call(SSFL_NR_munmap, (uint64_t)mp, 4096,
+                                      0, 0, 0, 0);
+            }
+            (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)ff, 0, 0, 0, 0, 0);
+        }
+        check("mmap_file_read", ok, ff);
+    }
+
     log_i64("[ssfl] PROBE_SUMMARY passed=", g_pass, "");
     log_i64("[ssfl] PROBE_FAILED=", g_fail, "");
     if (g_fail == 0) log_msg("[ssfl] PROBE_PASS\n");
