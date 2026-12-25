@@ -1,0 +1,306 @@
+// SPDX-FileCopyrightText: 2026 Yo-yo-ooo
+// SPDX-License-Identifier: MIT
+/* SSFL 内存系统调用：mmap/mremap/munmap/mprotect/brk。 */
+#include "ssfl_internal.h"
+#include <mem/pmm.h>
+
+uint64_t ssfl_munmap_common(uint64_t addr, uint64_t length);
+
+/* 解除 [addr, addr+length) 内任意重叠的 VMA；调用方保证页对齐。 */
+static void ssfl_unmap_overlap(pagemap_t *pm, uint64_t addr, uint64_t length)
+{
+    uint64_t end = addr + length;
+    for (;;) {
+        spinlock_lock(&pm->vma_lock);
+        vma_region_t *r = VMM::VMA::FindRegion(pm, addr);
+        if (!r || r->start >= end) {
+            spinlock_unlock(&pm->vma_lock);
+            break;
+        }
+        uint64_t rstart = r->start;
+        uint64_t rend = r->start + r->page_count * 4096u;
+        if (rstart < addr) {
+            r = VMM::VMA::SplitRegion(pm, r, addr);
+            if (!r) { spinlock_unlock(&pm->vma_lock); break; }
+            rstart = r->start;
+            rend = rstart + r->page_count * 4096u;
+        }
+        if (rend > end) {
+            VMM::VMA::SplitRegion(pm, r, end);
+            rend = end;
+        }
+        (void)rend;
+        spinlock_unlock(&pm->vma_lock);
+        VMM::Free(pm, (void *)rstart);
+    }
+}
+
+static void ssfl_zero_user(uint64_t addr, uint64_t length)
+{
+    uint8_t z[256];
+    ssfl_memset(z, 0, sizeof(z));
+    uint64_t done = 0;
+    while (done < length) {
+        uint64_t n = length - done;
+        if (n > sizeof(z)) n = sizeof(z);
+        if (!ssfl_copy_to_user(addr + done, z, n)) break;
+        done += n;
+    }
+}
+
+uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
+                                 uint64_t flags, uint64_t fd, uint64_t offset)
+{
+    (void)prot;
+    if (length == 0) return (uint64_t)(int64_t)-EINVAL;
+    bool fixed = (flags & kMapFixed) != 0;
+    if ((offset & 4095u) != 0) return (uint64_t)(int64_t)-EINVAL;
+
+    ssfl_fd_meta fm;
+    bool file_map = !(flags & kMapAnonymous);
+    if (file_map) {
+        if (fd == (uint64_t)-1 || fd >= (uint64_t)kMaxFd)
+            return (uint64_t)(int64_t)-EBADF;
+        int32_t rc = ssfl_fd_snapshot((int32_t)fd, &fm);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
+        if (fm.kind != SSFL_VK_REAL || fm.sky_fd < 0 || fm.is_dir)
+            return (uint64_t)(int64_t)-EACCES;
+    }
+
+    pagemap_t *pm = ssfl_pagemap();
+    if (!pm) return (uint64_t)(int64_t)-EFAULT;
+    uint64_t pages = (length + 4095u) / 4096u;
+    if (pages == 0 || pages > (1u << 18)) return (uint64_t)(int64_t)-ENOMEM;
+    uint64_t aligned_len = pages * 4096u;
+
+    uint64_t ret;
+    if (fixed) {
+        if ((addr & 4095u) != 0 || addr + aligned_len < addr ||
+            addr + aligned_len > 0x0000800000000000ULL)
+            return (uint64_t)(int64_t)-EINVAL;
+        ssfl_unmap_overlap(pm, addr, aligned_len);
+        uint64_t vflags = MM_READ | MM_WRITE | MM_USER;
+        spinlock_lock(&pm->vma_lock);
+        uint64_t got = VMM::VMA::InternalAlloc(pm, pages, vflags, addr);
+        if (got != addr) {
+            spinlock_unlock(&pm->vma_lock);
+            return (uint64_t)(int64_t)-ENOMEM;
+        }
+        spinlock_lock(&pm->pt_lock);
+        for (uint64_t i = 0; i < pages; i++) {
+            void *pg = PMM::Request();
+            if (!pg) {
+                spinlock_unlock(&pm->pt_lock);
+                spinlock_unlock(&pm->vma_lock);
+                VMM::Free(pm, (void *)addr);
+                return (uint64_t)(int64_t)-ENOMEM;
+            }
+            VMM::Map4K(pm, addr + i * 4096u, (uint64_t)pg, vflags);
+        }
+        VMM::NewMapping(pm, addr, pages, vflags);
+        spinlock_unlock(&pm->pt_lock);
+        spinlock_unlock(&pm->vma_lock);
+        ret = addr;
+    } else {
+        ret = (uint64_t)VMM::Alloc(pm, pages, true);
+        if (!ret) return (uint64_t)(int64_t)-ENOMEM;
+        spinlock_lock(&pm->vma_lock);
+        if (!VMM::VMA::FindRegion(pm, ret)) {
+            VMM::VMA::AddRegion(pm, ret, pages, MM_READ | MM_WRITE | MM_USER);
+        }
+        spinlock_unlock(&pm->vma_lock);
+    }
+    if (!file_map) {
+        ssfl_zero_user(ret, aligned_len);
+        return ret;
+    }
+    uint8_t kbuf[4096];
+    uint64_t done = 0;
+    uint64_t pos_tmp = 0;
+    int32_t rc = ssfl_vfs->seek(fm.sky_fd, offset, KMOD_VFS_SEEK_SET, &pos_tmp);
+    if (rc == 0) {
+        while (done < aligned_len) {
+            uint64_t want = aligned_len - done;
+            if (want > sizeof(kbuf)) want = sizeof(kbuf);
+            uint64_t got = 0;
+            int32_t rr = ssfl_vfs->read(fm.sky_fd, kbuf, want, &got);
+            if (rr > 0) { rc = -rr; break; }
+            if (rr < 0) { rc = rr; break; }
+            if (got == 0) break;
+            if (!ssfl_copy_to_user(ret + done, kbuf, got)) { rc = -EFAULT; break; }
+            done += got;
+            if (got < want) break;
+        }
+    }
+    if (rc < 0) {
+        ssfl_munmap_common(ret, aligned_len);
+        return (uint64_t)(int64_t)rc;
+    }
+    if (done < aligned_len) {
+        ssfl_memset(kbuf, 0, sizeof(kbuf));
+        while (done < aligned_len) {
+            uint64_t want = aligned_len - done;
+            if (want > sizeof(kbuf)) want = sizeof(kbuf);
+            if (!ssfl_copy_to_user(ret + done, kbuf, want)) {
+                ssfl_munmap_common(ret, aligned_len);
+                return (uint64_t)(int64_t)-EFAULT;
+            }
+            done += want;
+        }
+    }
+    return ret;
+}
+
+uint64_t ssfl_mremap_common(uint64_t old_addr, uint64_t old_size,
+                                   uint64_t new_size, uint64_t flags,
+                                   uint64_t new_addr)
+{
+    (void)flags; (void)new_addr;
+    if (old_size == 0 || new_size == 0) return (uint64_t)(int64_t)-EINVAL;
+    if ((old_addr & 4095u) != 0) return (uint64_t)(int64_t)-EINVAL;
+    uint64_t old_pages = (old_size + 4095u) / 4096u;
+    uint64_t new_pages = (new_size + 4095u) / 4096u;
+    uint64_t old_len = old_pages * 4096u;
+    uint64_t new_len = new_pages * 4096u;
+    if (new_pages > (1u << 18)) return (uint64_t)(int64_t)-ENOMEM;
+    pagemap_t *pm = ssfl_pagemap();
+    if (!pm) return (uint64_t)(int64_t)-EFAULT;
+
+    if (new_pages <= old_pages) {
+        if (new_pages < old_pages) {
+            uint64_t rc = ssfl_munmap_common(old_addr + new_len, old_len - new_len);
+            if ((int64_t)rc < 0) return rc;
+        }
+        return old_addr;
+    }
+    uint64_t ret = (uint64_t)VMM::Alloc(pm, new_pages, true);
+    if (!ret) return (uint64_t)(int64_t)-ENOMEM;
+    spinlock_lock(&pm->vma_lock);
+    if (!VMM::VMA::FindRegion(pm, ret)) {
+        VMM::VMA::AddRegion(pm, ret, new_pages, MM_READ | MM_WRITE | MM_USER);
+    }
+    spinlock_unlock(&pm->vma_lock);
+    uint8_t kbuf[256];
+    uint64_t copied = 0;
+    while (copied < old_len) {
+        uint64_t chunk = old_len - copied;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        if (!ssfl_copy_from_user(kbuf, old_addr + copied, chunk) ||
+            !ssfl_copy_to_user(ret + copied, kbuf, chunk)) {
+            ssfl_munmap_common(ret, new_len);
+            return (uint64_t)(int64_t)-EFAULT;
+        }
+        copied += chunk;
+    }
+    ssfl_memset(kbuf, 0, sizeof(kbuf));
+    while (copied < new_len) {
+        uint64_t chunk = new_len - copied;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        if (!ssfl_copy_to_user(ret + copied, kbuf, chunk)) {
+            ssfl_munmap_common(ret, new_len);
+            return (uint64_t)(int64_t)-EFAULT;
+        }
+        copied += chunk;
+    }
+    ssfl_munmap_common(old_addr, old_len);
+    return ret;
+}
+
+uint64_t ssfl_munmap_common(uint64_t addr, uint64_t length)
+{
+    if (length == 0) return 0;
+    if (addr & 4095u) return (uint64_t)(int64_t)-EINVAL;
+    pagemap_t *pm = ssfl_pagemap();
+    if (!pm) return (uint64_t)(int64_t)-EFAULT;
+    uint64_t pages = (length + 4095u) / 4096u;
+    uint64_t len = pages * 4096u;
+    if (addr + len < addr) return (uint64_t)(int64_t)-EINVAL;
+    ssfl_unmap_overlap(pm, addr, len);
+    return 0;
+}
+
+uint64_t ssfl_mprotect_common(uint64_t addr, uint64_t len, uint64_t prot)
+{
+    (void)prot;
+    if (len == 0) return 0;
+    if (addr & 4095u) return (uint64_t)(int64_t)-EINVAL;
+    pagemap_t *pm = ssfl_pagemap();
+    if (!pm) return (uint64_t)(int64_t)-EFAULT;
+    spinlock_lock(&pm->vma_lock);
+    vma_region_t *r = VMM::VMA::FindRegion(pm, addr);
+    spinlock_unlock(&pm->vma_lock);
+    if (!r) return (uint64_t)(int64_t)-ENOMEM;
+    /* 现有 VMM 没有跨模块的页级改属性导出；语义上接受并保持 RW 映射。 */
+    return 0;
+}
+
+uint64_t ssfl_brk_common(uint64_t addr)
+{
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
+    pagemap_t *pm = ssfl_pagemap();
+    if (!pm) return (uint64_t)(int64_t)-EFAULT;
+
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    if (!p) {
+        ssfl_unlock(fl);
+        return (uint64_t)(int64_t)-ENFILE;
+    }
+    uint64_t base = p->brk_base;
+    uint64_t cur = p->brk_cur;
+    ssfl_unlock(fl);
+
+    if (base == 0) {
+        uint64_t arena = (uint64_t)VMM::Alloc(pm, kBrkPages, true);
+        if (!arena) return cur;
+        ssfl_zero_user(arena, (uint64_t)kBrkPages * 4096u);
+        spinlock_lock(&pm->vma_lock);
+        if (!VMM::VMA::FindRegion(pm, arena)) {
+            VMM::VMA::AddRegion(pm, arena, kBrkPages,
+                                MM_READ | MM_WRITE | MM_USER);
+        }
+        spinlock_unlock(&pm->vma_lock);
+        fl = ssfl_lock();
+        p = ssfl_proc_find_locked(pid, true);
+        if (!p) {
+            ssfl_unlock(fl);
+            return cur;
+        }
+        if (p->brk_base == 0) {
+            p->brk_base = arena;
+            p->brk_end = arena + (uint64_t)kBrkPages * 4096u;
+            p->brk_cur = arena;
+            p->brk_pages = kBrkPages;
+        } else {
+            uint64_t dup = arena;
+            ssfl_unlock(fl);
+            spinlock_lock(&pm->vma_lock);
+            vma_region_t *vr = VMM::VMA::FindRegion(pm, dup);
+            if (vr) VMM::VMA::RemoveRegion(pm, vr);
+            spinlock_unlock(&pm->vma_lock);
+            VMM::Free(pm, (void *)dup);
+            fl = ssfl_lock();
+            p = ssfl_proc_find_locked(pid, true);
+        }
+        base = p ? p->brk_base : base;
+        cur = p ? p->brk_cur : cur;
+        ssfl_unlock(fl);
+    }
+    if (addr == 0) return cur;
+    fl = ssfl_lock();
+    p = ssfl_proc_find_locked(pid, true);
+    if (!p) {
+        ssfl_unlock(fl);
+        return cur;
+    }
+    uint64_t old = p->brk_cur;
+    if (addr < p->brk_base || addr > p->brk_end) {
+        ssfl_unlock(fl);
+        return old;
+    }
+    p->brk_cur = addr;
+    ssfl_unlock(fl);
+    return addr;
+}
+

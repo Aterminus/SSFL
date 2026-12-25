@@ -14,7 +14,9 @@ KLD ?= ld
 MOD_OBJDIR := obj
 MOD_OUTDIR := $(KERNEL_DIR)/bin-$(KARCH)/modules
 MOD_OUT := $(MOD_OUTDIR)/ssfl_linux.ko
-MOD_SRCS := module/ssfl_linux.cpp module/ssfl_syscall_table.cpp
+MOD_SRCS := module/ssfl_core.cpp module/ssfl_vfs.cpp module/ssfl_fileops.cpp \
+            module/ssfl_mem.cpp module/ssfl_proc.cpp module/ssfl_entries.cpp \
+            module/ssfl_syscall_table.cpp
 MOD_OBJS := $(patsubst module/%.cpp,$(MOD_OBJDIR)/%.cxx.o,$(MOD_SRCS))
 
 # 与 kernel/Makefile 的 KMOD_CXXFLAGS 保持一致：

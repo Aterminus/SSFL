@@ -1,0 +1,608 @@
+// SPDX-FileCopyrightText: 2026 Yo-yo-ooo
+// SPDX-License-Identifier: MIT
+/* SSFL 进程、时间、调度、信号与随机数系统调用。 */
+#include "ssfl_internal.h"
+
+uint64_t ssfl_arch_prctl_common(uint64_t code, uint64_t addr)
+{
+    thread_t *t = Schedule::this_thread();
+    if (!t) return (uint64_t)(int64_t)-ESRCH;
+    constexpr uint64_t kArchSetFs = 0x1002u;
+    constexpr uint64_t kArchGetFs = 0x1003u;
+    if (code == kArchSetFs) {
+        if (addr >= 0x0000800000000000ULL) return (uint64_t)(int64_t)-EPERM;
+        t->fs = addr;
+        wrmsr(FS_BASE, addr);
+        return 0;
+    }
+    if (code == kArchGetFs) {
+        uint64_t base = t->fs ? t->fs : rdmsr(FS_BASE);
+        if (!ssfl_copy_to_user(addr, &base, sizeof(base)))
+            return (uint64_t)(int64_t)-EFAULT;
+        return 0;
+    }
+    return (uint64_t)(int64_t)-EINVAL;
+}
+
+uint64_t ssfl_uname_common(uint64_t ubuf)
+{
+    ssfl_utsname u;
+    ssfl_memset(&u, 0, sizeof(u));
+    ssfl_strcpy_cap(u.sysname, sizeof(u.sysname), "Skyline");
+    ssfl_strcpy_cap(u.nodename, sizeof(u.nodename), "skyline");
+    ssfl_strcpy_cap(u.release, sizeof(u.release), "0.1.0");
+    ssfl_strcpy_cap(u.version, sizeof(u.version), "ssfl-linux");
+    ssfl_strcpy_cap(u.machine, sizeof(u.machine), "x86_64");
+    if (!ssfl_copy_to_user(ubuf, &u, sizeof(u)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_sysinfo_common(uint64_t ubuf)
+{
+    if (ubuf == 0) return (uint64_t)(int64_t)-EFAULT;
+    uint8_t buf[112];
+    ssfl_memset(buf, 0, sizeof(buf));
+    uint64_t ms = ssfl_now_ms();
+    ssfl_wr64(buf + 0, ms / 1000u);                 /* uptime 秒 */
+    ssfl_wr64(buf + 8, 0); ssfl_wr64(buf + 16, 0); ssfl_wr64(buf + 24, 0);
+    const uint64_t total = 2ull * 1024ull * 1024ull * 1024ull;
+    ssfl_wr64(buf + 32, total);                     /* totalram */
+    ssfl_wr64(buf + 40, total / 2u);                /* freeram */
+    ssfl_wr64(buf + 48, 0);                         /* sharedram */
+    ssfl_wr64(buf + 56, 0);                         /* bufferram */
+    ssfl_wr64(buf + 64, 0);                         /* totalswap */
+    ssfl_wr64(buf + 72, 0);                         /* freeswap */
+    ssfl_wr16(buf + 80, 4);                         /* procs */
+    ssfl_wr16(buf + 82, 0);
+    ssfl_wr64(buf + 88, 0);                         /* totalhigh */
+    ssfl_wr64(buf + 96, 0);                         /* freehigh */
+    ssfl_wr32(buf + 104, 1);                        /* mem_unit */
+    if (!ssfl_copy_to_user(ubuf, buf, sizeof(buf)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_gettimeofday_common(uint64_t tv_ptr, uint64_t tz_ptr)
+{
+    (void)tz_ptr;
+    uint64_t ms = ssfl_now_ms();
+    ssfl_timeval tv;
+    tv.tv_sec = (int64_t)ssfl_rtc_unix();
+    tv.tv_usec = (int64_t)(ms % 1000u) * 1000ll;
+    if (tv_ptr != 0 && !ssfl_copy_to_user(tv_ptr, &tv, sizeof(tv)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_clock_gettime_common(uint64_t clkid, uint64_t tp)
+{
+    if (tp == 0) return (uint64_t)(int64_t)-EFAULT;
+    ssfl_timespec ts;
+    ssfl_memset(&ts, 0, sizeof(ts));
+    if (clkid == 0u || clkid == 4u || clkid == 8u) {
+        uint64_t ms = ssfl_now_ms();
+        ts.tv_sec = (int64_t)ssfl_rtc_unix();
+        ts.tv_nsec = (int64_t)(ms % 1000u) * 1000000ll;
+    } else if (clkid == 1u || clkid == 5u || clkid == 6u || clkid == 7u ||
+               clkid == 9u) {
+        uint64_t ms = ssfl_now_ms();
+        ts.tv_sec = (int64_t)(ms / 1000u);
+        ts.tv_nsec = (int64_t)(ms % 1000u) * 1000000ll;
+    } else {
+        return (uint64_t)(int64_t)-EINVAL;
+    }
+    if (!ssfl_copy_to_user(tp, &ts, sizeof(ts)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_clock_getres_common(uint64_t clkid, uint64_t tp)
+{
+    if (tp == 0) return (uint64_t)(int64_t)-EFAULT;
+    ssfl_timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 1000000;
+    if (clkid > 11u && clkid != 0xffffffffu) return (uint64_t)(int64_t)-EINVAL;
+    if (!ssfl_copy_to_user(tp, &ts, sizeof(ts)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_nanosleep_common(uint64_t req_ptr, uint64_t rem_ptr)
+{
+    (void)rem_ptr;
+    if (req_ptr == 0) return (uint64_t)(int64_t)-EFAULT;
+    ssfl_timespec ts;
+    if (!ssfl_copy_from_user(&ts, req_ptr, sizeof(ts)))
+        return (uint64_t)(int64_t)-EFAULT;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000ll)
+        return (uint64_t)(int64_t)-EINVAL;
+    uint64_t ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    if (ts.tv_nsec % 1000000ll) ms++;
+    if (ms > 0) Schedule::Sleep(ms);
+    else Schedule::Yield();
+    return 0;
+}
+
+uint64_t ssfl_getrlimit_common(uint64_t res, uint64_t ubuf)
+{
+    if (ubuf == 0) return (uint64_t)(int64_t)-EFAULT;
+    ssfl_rlimit rl;
+    rl.rlim_cur = 0x7fffffffffffffffull;
+    rl.rlim_max = 0x7fffffffffffffffull;
+    if (res == 7u) { rl.rlim_cur = 64; rl.rlim_max = 64; }
+    else if (res == 3u) { rl.rlim_cur = 256 * 1024u * 1024u; rl.rlim_max = rl.rlim_cur; }
+    else if (res > 15u) return (uint64_t)(int64_t)-EINVAL;
+    if (!ssfl_copy_to_user(ubuf, &rl, sizeof(rl)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_prlimit64_common(uint64_t pid, uint64_t res,
+                                      uint64_t new_rlim, uint64_t old_rlim)
+{
+    (void)pid;
+    if (new_rlim != 0) {
+        ssfl_rlimit nr;
+        if (!ssfl_copy_from_user(&nr, new_rlim, sizeof(nr)))
+            return (uint64_t)(int64_t)-EFAULT;
+    }
+    if (old_rlim != 0) return ssfl_getrlimit_common(res, old_rlim);
+    return 0;
+}
+
+uint64_t ssfl_umask_common(uint64_t mask)
+{
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    if (!p) {
+        ssfl_unlock(fl);
+        return (uint64_t)(int64_t)-ENFILE;
+    }
+    uint32_t old = p->umask;
+    p->umask = (uint32_t)mask & 0777u;
+    ssfl_unlock(fl);
+    return old;
+}
+
+uint64_t ssfl_prctl_common(uint64_t opt, uint64_t a1, uint64_t a2,
+                                  uint64_t a3, uint64_t a4)
+{
+    (void)a2; (void)a3; (void)a4;
+    if (opt == 15u) { /* PR_SET_NAME */
+        char name[16];
+        if (!ssfl_copy_from_user(name, a1, sizeof(name)))
+            return (uint64_t)(int64_t)-EFAULT;
+        return 0;
+    }
+    if (opt == 16u) { /* PR_GET_NAME */
+        char name[16];
+        ssfl_memset(name, 0, sizeof(name));
+        ssfl_strcpy_cap(name, sizeof(name), "ssfl-task");
+        if (!ssfl_copy_to_user(a1, name, sizeof(name)))
+            return (uint64_t)(int64_t)-EFAULT;
+        return 0;
+    }
+    if (opt == 1u || opt == 4u || opt == 38u) return 0;
+    if (opt == 3u) return 1u;
+    if (opt == 39u) return 0;
+    if (opt == 2u) {
+        int32_t zero = 0;
+        if (a1 && !ssfl_copy_to_user(a1, &zero, sizeof(zero)))
+            return (uint64_t)(int64_t)-EFAULT;
+        return 0;
+    }
+    return (uint64_t)(int64_t)-EINVAL;
+}
+
+uint64_t ssfl_futex_common(uint64_t uaddr, uint64_t op, uint64_t val,
+                                  uint64_t timeout, uint64_t uaddr2, uint64_t val3)
+{
+    (void)uaddr2; (void)val3;
+    uint32_t cmd = (uint32_t)op & 0x7fu;
+    if (cmd == 0u || cmd == 9u) {             /* FUTEX_WAIT / WAIT_BITSET */
+        uint32_t cur = 0;
+        if (!ssfl_copy_from_user(&cur, uaddr, sizeof(cur)))
+            return (uint64_t)(int64_t)-EFAULT;
+        if (cur != (uint32_t)val) return (uint64_t)(int64_t)-EAGAIN;
+        uint64_t start = ssfl_now_ms();
+        uint64_t timeout_ms = 0;
+        bool has_timeout = false;
+        if (timeout != 0) {
+            ssfl_timespec ts;
+            if (!ssfl_copy_from_user(&ts, timeout, sizeof(ts)))
+                return (uint64_t)(int64_t)-EFAULT;
+            if (ts.tv_sec < 0 || ts.tv_nsec < 0) return (uint64_t)(int64_t)-EINVAL;
+            timeout_ms = (uint64_t)ts.tv_sec * 1000u +
+                         (uint64_t)ts.tv_nsec / 1000000u;
+            has_timeout = true;
+        }
+        for (;;) {
+            Schedule::Yield();
+            if (!ssfl_copy_from_user(&cur, uaddr, sizeof(cur)))
+                return (uint64_t)(int64_t)-EFAULT;
+            if (cur != (uint32_t)val) return 0;
+            if (has_timeout && ssfl_now_ms() - start >= timeout_ms)
+                return (uint64_t)(int64_t)-ETIMEDOUT;
+        }
+    }
+    if (cmd == 1u) { /* FUTEX_WAKE */
+        return 0;
+    }
+    if (cmd == 3u || cmd == 4u) return 0;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+uint64_t ssfl_wait4_common(uint64_t pid, uint64_t status_ptr,
+                                  uint64_t options, uint64_t rusage_ptr)
+{
+    (void)rusage_ptr;
+    int32_t cpid = 0, code = 0;
+    bool got = Schedule::ConsumeChildExitEvent(&cpid, &code);
+    if (!got) {
+        if (options & 1u) { /* WNOHANG */
+            if (status_ptr) {
+                int32_t zero = 0;
+                if (!ssfl_copy_to_user(status_ptr, &zero, sizeof(zero)))
+                    return (uint64_t)(int64_t)-EFAULT;
+            }
+            return 0;
+        }
+        for (;;) {
+            Schedule::Yield();
+            if (Schedule::ConsumeChildExitEvent(&cpid, &code)) {
+                got = true;
+                break;
+            }
+        }
+    }
+    if (!got) return (uint64_t)(int64_t)-ECHILD;
+    (void)pid;
+    if (status_ptr) {
+        int32_t w = (code & 0xff) << 8;
+        if (!ssfl_copy_to_user(status_ptr, &w, sizeof(w)))
+            return (uint64_t)(int64_t)-EFAULT;
+    }
+    return (uint64_t)(int64_t)cpid;
+}
+
+uint64_t ssfl_kill_common(uint64_t pid, uint64_t sig)
+{
+    int32_t me = ssfl_cur_pid();
+    if (me < 0) return (uint64_t)(int64_t)-ESRCH;
+    if (pid == 0 || (int32_t)pid == me) {
+        if (sig == 0) return 0;
+        Schedule::Exit((int32_t)(128 + (sig & 0x7f)));
+        return 0;
+    }
+    return sig == 0 ? (uint64_t)(int64_t)-ESRCH : (uint64_t)(int64_t)-ESRCH;
+}
+
+static uint64_t ssfl_fork_impl(void *frame, uint64_t new_stack)
+{
+    if (!frame) return (uint64_t)(int64_t)-EINVAL;
+    Schedule::PAUSE();
+    proc_t *proc = Schedule::ForkProcess();
+    if (!proc) {
+        Schedule::Resume();
+        return (uint64_t)(int64_t)-ENOMEM;
+    }
+    thread_t *t = Schedule::ForkThread(proc, Schedule::this_thread(), frame);
+    if (!t) {
+        Schedule::Resume();
+        return (uint64_t)(int64_t)-ENOMEM;
+    }
+    if (new_stack != 0) {
+        t->ctx.rsp = new_stack;
+        t->thread_stack = new_stack;
+    }
+    /* 复制父进程 SSFL 逻辑 fd/umask/cwd，并增加管道引用计数。 */
+    int32_t parent_pid = ssfl_cur_pid();
+    if (parent_pid >= 0) {
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *pp = ssfl_proc_find_locked(parent_pid, false);
+        if (pp) {
+            ssfl_proc_state *cp = ssfl_proc_find_locked((int32_t)proc->id, true);
+            if (cp) {
+                *cp = *pp;
+                cp->pid = (int32_t)proc->id;
+                cp->used = 1;
+                for (int32_t i = 0; i < kMaxFd; i++) {
+                    if (cp->fds[i].used && cp->fds[i].kind == SSFL_VK_PIPE)
+                        ssfl_pipe_ref_locked(cp->fds[i].pipe_id,
+                                             cp->fds[i].pipe_end, 1);
+                }
+            }
+        }
+        ssfl_unlock(fl);
+    }
+    Schedule::Resume();
+    return proc->id;
+}
+
+uint64_t ssfl_fork_common(void *frame)
+{
+    return ssfl_fork_impl(frame, 0);
+}
+
+uint64_t ssfl_getrandom_common(uint64_t ubuf, uint64_t len, uint64_t flags)
+{
+    if (len == 0) return 0;
+    if (len > 4096u) len = 4096u;
+    uint8_t kbuf[256];
+    uint64_t done = 0;
+    while (done < len) {
+        uint64_t chunk = len - done;
+        if (chunk > sizeof(kbuf)) chunk = sizeof(kbuf);
+        KmodSeatRandomFill(kbuf, chunk);
+        if (!ssfl_copy_to_user(ubuf + done, kbuf, chunk))
+            return done > 0 ? done : (uint64_t)(int64_t)-EFAULT;
+        done += chunk;
+    }
+    (void)flags;
+    return done;
+}
+
+uint64_t ssfl_ioctl_common(uint64_t fd, uint64_t req, uint64_t arg)
+{
+    (void)fd; (void)req; (void)arg;
+    return (uint64_t)(int64_t)-ENOTTY;
+}
+
+uint64_t ssfl_dir_mk_common(uint64_t upath, uint64_t mode)
+{
+    return ssfl_mkdir_common(upath, kAT_FDCWD, mode);
+}
+
+uint64_t ssfl_exit_common(uint64_t code)
+{
+    Schedule::Exit((int32_t)(code & 0xffu));
+    return 0;
+}
+
+uint64_t ssfl_sched_getaffinity_common(uint64_t pid, uint64_t cpusetsize,
+                                              uint64_t mask_ptr)
+{
+    (void)pid;
+    if (mask_ptr == 0) return (uint64_t)(int64_t)-EFAULT;
+    if (cpusetsize < 8u) return (uint64_t)(int64_t)-EINVAL;
+    thread_t *t = Schedule::this_thread();
+    uint32_t cpu = t ? t->cpu_num : 0u;
+    uint64_t mask = cpu < 64u ? (1ull << cpu) : 1ull;
+    if (!ssfl_copy_to_user(mask_ptr, &mask, sizeof(mask)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 8;
+}
+
+uint64_t ssfl_sched_getparam_common(uint64_t pid, uint64_t param_ptr)
+{
+    (void)pid;
+    if (param_ptr == 0) return (uint64_t)(int64_t)-EFAULT;
+    int32_t prio = 0;
+    if (!ssfl_copy_to_user(param_ptr, &prio, sizeof(prio)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_sched_rr_interval_common(uint64_t pid, uint64_t ts_ptr)
+{
+    (void)pid;
+    if (ts_ptr == 0) return (uint64_t)(int64_t)-EFAULT;
+    ssfl_timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 1000000;
+    if (!ssfl_copy_to_user(ts_ptr, &ts, sizeof(ts)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_getresuid_common(uint64_t ruid_ptr, uint64_t euid_ptr,
+                                      uint64_t suid_ptr)
+{
+    uint32_t z = 0;
+    if (ruid_ptr && !ssfl_copy_to_user(ruid_ptr, &z, sizeof(z)))
+        return (uint64_t)(int64_t)-EFAULT;
+    if (euid_ptr && !ssfl_copy_to_user(euid_ptr, &z, sizeof(z)))
+        return (uint64_t)(int64_t)-EFAULT;
+    if (suid_ptr && !ssfl_copy_to_user(suid_ptr, &z, sizeof(z)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_sigaltstack_common(uint64_t ss_ptr, uint64_t old_ptr)
+{
+    (void)ss_ptr;
+    if (old_ptr) {
+        uint8_t buf[24];
+        ssfl_memset(buf, 0, sizeof(buf));
+        ssfl_wr32(buf + 8, 2u); /* SS_DISABLE */
+        if (!ssfl_copy_to_user(old_ptr, buf, sizeof(buf)))
+            return (uint64_t)(int64_t)-EFAULT;
+    }
+    return 0;
+}
+
+uint64_t ssfl_times_common(uint64_t ubuf)
+{
+    if (ubuf) {
+        int64_t tms[4] = {0, 0, 0, 0};
+        if (!ssfl_copy_to_user(ubuf, tms, sizeof(tms)))
+            return (uint64_t)(int64_t)-EFAULT;
+    }
+    return ssfl_now_ms() / 10u;
+}
+
+uint64_t ssfl_getrusage_common(uint64_t who, uint64_t usage_ptr)
+{
+    (void)who;
+    if (usage_ptr == 0) return (uint64_t)(int64_t)-EFAULT;
+    uint8_t zero[144];
+    ssfl_memset(zero, 0, sizeof(zero));
+    if (!ssfl_copy_to_user(usage_ptr, zero, sizeof(zero)))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_setitimer_zero_common(uint64_t which, uint64_t curr_ptr)
+{
+    (void)which;
+    if (curr_ptr) {
+        uint8_t zero[32];
+        ssfl_memset(zero, 0, sizeof(zero));
+        if (!ssfl_copy_to_user(curr_ptr, zero, sizeof(zero)))
+            return (uint64_t)(int64_t)-EFAULT;
+    }
+    return 0;
+}
+
+uint64_t ssfl_getgroups_common(uint64_t size, uint64_t list_ptr)
+{
+    (void)list_ptr;
+    if (size > 0) return 0;
+    return 0;
+}
+
+uint64_t ssfl_sigpending_common(uint64_t set_ptr, uint64_t sigsetsize)
+{
+    if (set_ptr == 0) return (uint64_t)(int64_t)-EFAULT;
+    uint64_t zero = 0;
+    uint64_t n = sigsetsize < 8u ? sigsetsize : 8u;
+    if (n > 0 && !ssfl_copy_to_user(set_ptr, &zero, n))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+
+uint64_t ssfl_mincore_common(uint64_t addr, uint64_t length, uint64_t vec)
+{
+    (void)addr;
+    uint64_t pages = (length + 4095u) / 4096u;
+    if (pages > 4096u) return (uint64_t)(int64_t)-ENOMEM;
+    uint8_t tmp[4096];
+    for (uint64_t i = 0; i < pages; i++) tmp[i] = 1;
+    if (pages && !ssfl_copy_to_user(vec, tmp, pages))
+        return (uint64_t)(int64_t)-EFAULT;
+    return 0;
+}
+/* execve：复用 syscall_proc 的既有 sys_load/sys_launch，不引入新内核槽位。 */
+/* 读 ELF 程序头，判断是否为带 PT_INTERP 的 Linux 动态可执行文件。
+   Linux 用户态 execve 由 ld.so 完成动态装载；Skyline 内核 loader 只装
+   主镜像，所以这里把目标程序转交给 /mp/linux_ld.so 原生加载。 */
+static bool ssfl_elf_has_interp(const char *vpath)
+{
+    char rpath[kPathMax];
+    if (ssfl_vpath_to_rpath(vpath, rpath, sizeof(rpath)) < 0) return false;
+    int32_t sky_fd = -1;
+    if (!ssfl_vfs || ssfl_vfs->open(rpath, KMOD_VFS_O_RDONLY, &sky_fd) != 0)
+        return false;
+    uint8_t hdr[4096];
+    uint64_t got = 0;
+    int32_t rr = ssfl_vfs->read(sky_fd, hdr, sizeof(hdr), &got);
+    ssfl_vfs->close(sky_fd);
+    if (rr != 0 || got < 64u) return false;
+    if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') return false;
+    if (hdr[4] != 2u) return false;
+    uint64_t phoff = 0;
+    for (int i = 0; i < 8; i++) phoff |= ((uint64_t)hdr[32 + i]) << (8 * i);
+    uint16_t phent = (uint16_t)(hdr[54] | (hdr[55] << 8));
+    uint16_t phnum = (uint16_t)(hdr[56] | (hdr[57] << 8));
+    if (phent < 56u || phent > 256u) return false;
+    for (uint16_t i = 0; i < phnum; i++) {
+        uint64_t off = phoff + (uint64_t)i * phent;
+        if (off + 56u > got) break;
+        const uint8_t *ph = hdr + off;
+        uint32_t type = (uint32_t)ph[0] | ((uint32_t)ph[1] << 8) |
+                        ((uint32_t)ph[2] << 16) | ((uint32_t)ph[3] << 24);
+        if (type == 3u) return true;  /* PT_INTERP */
+    }
+    return false;
+}
+
+uint64_t ssfl_execve_common(uint64_t upath, uint64_t argv, uint64_t envp)
+{
+    /* Linux 动态 ELF：ld.so 作为解释器，argv = [ld.so, target, args...] */
+    if (upath != 0) {
+        char vpath[kPathMax];
+        if (ssfl_user_cstr(vpath, sizeof(vpath), upath) < 0)
+            return (uint64_t)(int64_t)-EFAULT;
+        bool _dyn = ssfl_elf_has_interp(vpath);
+        if (!ssfl_streq(vpath, "/mp/linux_ld.so") && _dyn) {
+            thread_t *t = Schedule::this_thread();
+            if (!t || !t->stack) return (uint64_t)(int64_t)-ENOMEM;
+            const uint64_t scratch = t->stack;
+            const uint64_t u_ld   = scratch + 0x1000u;
+            const uint64_t u_tgt  = scratch + 0x1200u;
+            const uint64_t u_envs = scratch + 0x1400u;
+            const uint64_t u_argv = scratch + 0x200u;
+            const uint64_t u_envp = scratch + 0x120u;
+            /* 字符串与指针数组都放到即将废弃的旧用户栈页上。 */
+            if (!ssfl_copy_to_user(u_ld, "/mp/linux_ld.so", 16)) return (uint64_t)(int64_t)-EFAULT;
+            uint32_t vlen = (uint32_t)ssfl_strlen(vpath) + 1u;
+            if (!ssfl_copy_to_user(u_tgt, vpath, vlen)) return (uint64_t)(int64_t)-EFAULT;
+            if (!ssfl_copy_to_user(u_envs, "LD_LIBRARY_PATH=/mp", 20)) return (uint64_t)(int64_t)-EFAULT;
+            uint64_t nargv[256];
+            uint32_t argc = 0;
+            nargv[argc++] = u_ld;
+            nargv[argc++] = u_tgt;
+            if (argv) {
+                for (uint32_t i = 0; i < 240u; i++) {
+                    uint64_t p = 0;
+                    if (!ssfl_copy_from_user(&p, argv + (uint64_t)i * 8u, 8u)) break;
+                    if (p == 0) break;
+                    if (i == 0u) continue;  /* argv[0] 由 ld.so+target 取代 */
+                    nargv[argc++] = p;
+                }
+            }
+            nargv[argc] = 0;
+            if (!ssfl_copy_to_user(u_argv, nargv, (uint64_t)(argc + 1u) * 8u))
+                return (uint64_t)(int64_t)-EFAULT;
+            uint64_t nenvp[256];
+            uint32_t envc = 0;
+            nenvp[envc++] = u_envs;
+            if (envp) {
+                for (uint32_t i = 0; i < 240u; i++) {
+                    uint64_t p = 0;
+                    if (!ssfl_copy_from_user(&p, envp + (uint64_t)i * 8u, 8u)) break;
+                    if (p == 0) break;
+                    nenvp[envc++] = p;
+                }
+            }
+            nenvp[envc] = 0;
+            if (!ssfl_copy_to_user(u_envp, nenvp, (uint64_t)(envc + 1u) * 8u))
+                return (uint64_t)(int64_t)-EFAULT;
+            upath = u_ld;
+            argv  = u_argv;
+            envp  = u_envp;
+        }
+    }
+    uint64_t r = sys_load(upath, argv, envp, 0, 0, 0, nullptr);
+    if ((int64_t)r < 0) return r;
+    int32_t child = (int32_t)r;
+    uint64_t lr = sys_launch((uint64_t)child, 0, 0, 0, 0, 0, nullptr);
+    if ((int64_t)lr < 0) return lr;
+    for (;;) {
+        int32_t cpid = 0, code = 0;
+        if (Schedule::ConsumeChildExitEvent(&cpid, &code)) {
+            if (cpid == child) {
+                Schedule::Exit(code & 0xff);
+                return 0;
+            }
+        } else {
+            Schedule::Yield();
+        }
+    }
+}
+
+uint64_t ssfl_clone_common(uint64_t flags, uint64_t stack,
+                                  uint64_t ptid, uint64_t ctid, uint64_t tls,
+                                  void *frame)
+{
+    (void)flags; (void)ptid; (void)ctid; (void)tls;
+    /* glibc posix_spawn 走 clone(CLONE_VM|CLONE_VFORK) + 子进程 execve。
+       SSFL 不做共享地址空间线程：按 fork 复制地址空间并让子进程从调用方
+       给的新栈返回，子进程紧接着 execve 重装镜像，语义对 spawn 足够。 */
+    return ssfl_fork_impl(frame, stack);
+}
+

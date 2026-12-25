@@ -255,6 +255,41 @@ static int run(void)
         check("fstat_created_size", st2.st_size == 14, st2.st_size);
     }
 
+    /* 6b) 越过当前 EOF 的 lseek 必须返回目标偏移，不能夹回旧文件大小。
+       BFD 写目标文件时会先 seek 到尚未写到的节头位置再回读；内核旧实现
+       把偏移夹到 file_size，导致 as 产出的 .o 缺节头表、ld 报 file too short。 */
+    long sfd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
+                                     (uint64_t)"/mp/ssfl_seek_eof.bin",
+                                     0x242u, 0644, 0, 0);
+    if (sfd >= 3) {
+        long w0 = (long)ssfl_linux_call(SSFL_NR_write, (uint64_t)sfd,
+                                        (uint64_t)"abc", 3, 0, 0, 0);
+        long sk1 = (long)ssfl_linux_call(SSFL_NR_lseek, (uint64_t)sfd, 64,
+                                         0, 0, 0, 0);
+        long w1 = (long)ssfl_linux_call(SSFL_NR_write, (uint64_t)sfd,
+                                        (uint64_t)"XYZ", 3, 0, 0, 0);
+        struct linux_statx st3;
+        long fs3 = (long)ssfl_linux_call(SSFL_NR_fstat, (uint64_t)sfd,
+                                         (uint64_t)&st3, 0, 0, 0, 0);
+        long sk2 = (long)ssfl_linux_call(SSFL_NR_lseek, (uint64_t)sfd, 64,
+                                         0, 0, 0, 0);
+        char xb[4] = {0, 0, 0, 0};
+        long pr = (long)ssfl_linux_call(SSFL_NR_pread64, (uint64_t)sfd,
+                                        (uint64_t)xb, 3, 64, 0, 0);
+        long sk3 = (long)ssfl_linux_call(SSFL_NR_lseek, (uint64_t)sfd, 0,
+                                         2, 0, 0, 0);
+        (void)ssfl_linux_call(SSFL_NR_close, (uint64_t)sfd, 0, 0, 0, 0, 0);
+        (void)ssfl_linux_call(SSFL_NR_unlink,
+                              (uint64_t)"/mp/ssfl_seek_eof.bin", 0, 0, 0, 0, 0);
+        check("lseek_beyond_eof", w0 == 3 && sk1 == 64 && w1 == 3 &&
+              fs3 == 0 && st3.st_size == 67, sk1);
+        check("pread_after_beyond_eof", pr == 3 && sk2 == 64 && sk3 == 67 &&
+              xb[0] == 'X' && xb[1] == 'Y' && xb[2] == 'Z', pr);
+    } else {
+        check("lseek_beyond_eof", 0, sfd);
+        check("pread_after_beyond_eof", 0, sfd);
+    }
+
     /* 7) 目录枚举、chdir/getcwd、mkdir/stat 目录 */
     long dfd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
                                      (uint64_t)"/mp", 0x10000u, 0, 0, 0);
