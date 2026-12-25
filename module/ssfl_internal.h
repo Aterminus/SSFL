@@ -16,6 +16,7 @@
 #include <klib/errno.h>
 #include <klib/kio.h>
 #include <klib/serial.h>
+#include <klib/algorithm/art.h>
 #include <fs/skyext4.h>
 #include <fs/skyfat.h>
 
@@ -23,6 +24,16 @@
 
 extern "C" void *kmalloc(size_t);
 extern "C" void kfree(void *);
+extern "C" art_tree *pid2proc_tree;
+extern "C" spinlock_t PID2PROC_TREE_LOCK;
+
+void ssfl_log_int(const char *tag, int32_t v);
+void ssfl_log_str(const char *tag, const char *s);
+bool ssfl_auxv_finalize_child(int32_t child, const char *exe_vpath);
+extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
+                                           uint64_t a2, uint64_t a3,
+                                           uint64_t a4, uint64_t a5,
+                                           void *frame);
 
 extern "C" kmod_syscall_fn g_ssfl_eco_table[KMOD_ECO_SYSCALL_MAX];
 extern "C" const uint32_t g_ssfl_eco_count;

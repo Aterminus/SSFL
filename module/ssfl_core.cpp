@@ -37,6 +37,16 @@ ssfl_pipe g_pipes[kMaxPipes];
 int32_t g_lock = 0;
 bool g_ready = false;
 
+void ssfl_log_int(const char *tag, int32_t v)
+{
+    if (kprintf_) kprintf_("%s%d\n", tag, (int)v);
+}
+
+void ssfl_log_str(const char *tag, const char *s)
+{
+    if (kprintf_) kprintf_("%s%s\n", tag, s ? s : "(null)");
+}
+
 uint64_t ssfl_lock(void)
 {
     uint64_t flags = sync ? sync->irq_save() : 0;
@@ -359,7 +369,7 @@ extern "C" uint64_t ssfl_spawn_linux_entry(uint64_t upath, uint64_t uargv,
     proc_t *caller = Schedule::this_proc();
     if (!caller) return (uint64_t)(int64_t)-ESRCH;
     uint32_t saved_eco = caller->eco;
-    caller->eco = KMOD_ECO_LINUX;
+    caller->eco = KMOD_ECO_EXTERNAL;
     uint64_t loaded = sys_load(upath, uargv, uenvp, 0, 0, 0, nullptr);
     caller->eco = saved_eco;
     if ((int64_t)loaded < 0) return loaded;
@@ -367,6 +377,7 @@ extern "C" uint64_t ssfl_spawn_linux_entry(uint64_t upath, uint64_t uargv,
     /* 子进程首次系统调用前先把可执行路径记进 SSFL 进程表，供 /proc/self/exe。 */
     char vpath[kPathMax];
     if (ssfl_user_cstr(vpath, sizeof(vpath), upath) >= 0) {
+        ssfl_auxv_finalize_child(child, vpath);
         ssfl_proc_state *cp = nullptr;
         uint64_t fl = ssfl_lock();
         cp = ssfl_proc_find_locked(child, true);
@@ -397,7 +408,7 @@ int32_t ssfl_mod_init(void)
 {
     if (!ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync) return KMOD_ERR_UNRESOLVED;
     g_ready = true;
-    int32_t erc = KmodEcoRegisterTable(KMOD_ECO_LINUX, "kernel.ssfl.linux",
+    int32_t erc = KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, "kernel.ssfl.linux",
                                        g_ssfl_eco_table,
                                        KMOD_ECO_SYSCALL_MAX);
     if (erc != KMOD_OK) {
@@ -422,6 +433,7 @@ void ssfl_mod_exit(void)
 KMOD_EXPORT_NAMESPACE("ssfl.linux", ssfl_ns);
 KMOD_EXPORT_SYSCALL(400u, ssfl_spawn_linux_entry);
 KMOD_EXPORT_SYSCALL(401u, ssfl_wait_child_entry);
+KMOD_EXPORT_SYSCALL(402u, ssfl_launch_tool_entry);
 
 KMOD_MANIFEST_FULL("kernel.ssfl.linux", "1.0.0", KMOD_TIER_IMPL,
                    (uint32_t)KMOD_MF_BOOT,
