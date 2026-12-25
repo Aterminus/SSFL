@@ -54,9 +54,12 @@ constexpr uint32_t kVfsFlagMask = KMOD_VFS_O_RDONLY | KMOD_VFS_O_WRONLY |
                                   KMOD_VFS_O_RDWR | KMOD_VFS_O_CREAT |
                                   KMOD_VFS_O_TRUNC | KMOD_VFS_O_APPEND;
 constexpr uint32_t kLinuxO_DIRECTORY = 0x10000u;
-constexpr uint32_t kLinuxO_CREAT = 0100u;
-constexpr uint32_t kLinuxO_TRUNC = 01000u;
+constexpr uint32_t kLinuxO_RDONLY = 0u;
 constexpr uint32_t kLinuxO_WRONLY = 1u;
+constexpr uint32_t kLinuxO_RDWR = 2u;
+constexpr uint32_t kLinuxO_CREAT = 0100u;
+constexpr uint32_t kLinuxO_EXCL = 0200u;
+constexpr uint32_t kLinuxO_TRUNC = 01000u;
 constexpr uint32_t kMapAnonymous = 0x20u;
 constexpr uint32_t kMapFixed = 0x10u;
 
@@ -95,7 +98,36 @@ enum ssfl_vkind : uint8_t {
     SSFL_VK_PROC_CWD_LINK = 7,
     SSFL_VK_PIPE = 8,
     SSFL_VK_PROC_EXE_LINK = 9,
+    SSFL_VK_DEV_FULL = 10,
+    SSFL_VK_MEMFD = 11,
+    SSFL_VK_EVENTFD = 12,
+    SSFL_VK_TIMERFD = 13,
+    SSFL_VK_EPOLL = 14,
+    SSFL_VK_SIGNALFD = 15,
+    SSFL_VK_INOTIFY = 16,
+    SSFL_VK_SOCKET = 17,
+    SSFL_VK_MQ = 18,
 };
+
+constexpr uint32_t kPollIn = 0x001u;
+constexpr uint32_t kPollPri = 0x002u;
+constexpr uint32_t kPollOut = 0x004u;
+constexpr uint32_t kPollErr = 0x008u;
+constexpr uint32_t kPollHup = 0x010u;
+constexpr uint32_t kPollNval = 0x020u;
+constexpr uint32_t kPollRdnorm = 0x040u;
+constexpr uint32_t kPollWrnorm = 0x100u;
+constexpr uint32_t kPollRdhup = 0x2000u;
+
+struct ssfl_sigaction_k {
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
+};
+
+constexpr uint32_t kSigMax = 64u;
+constexpr uint64_t kSigUnblockable = (1ull << (9u - 1u)) | (1ull << (19u - 1u));
 
 enum ssfl_vdir_id : uint8_t {
     SSFL_VD_NONE = 0,
@@ -115,6 +147,8 @@ struct ssfl_fd_entry {
     uint32_t dir_pos; /* 目录 fd 已消费的目录项数，供小缓冲多次 getdents64 续读 */
     int32_t pipe_id;
     int32_t pipe_end; /* 0 = 读端，1 = 写端 */
+    int32_t obj_id;   /* 扩展对象编号：memfd/eventfd/timerfd/epoll/inotify/socket/mq */
+    int32_t mq_flags; /* 消息队列打开标志 */
     uint8_t kind;
     uint8_t vdir;
     uint8_t pad0;
@@ -129,6 +163,8 @@ struct ssfl_fd_meta {
     uint32_t dir_pos;
     int32_t pipe_id;
     int32_t pipe_end;
+    int32_t obj_id;
+    int32_t mq_flags;
     uint8_t kind;
     uint8_t vdir;
     char vpath[kPathMax];
@@ -154,6 +190,29 @@ struct ssfl_proc_state {
     uint32_t exe_len;
     char cwd[kPathMax];
     char exe_path[kPathMax];
+    /* POSIX 身份与作业控制：兼容层以 uid/gid 0 为初始身份。 */
+    uint32_t uid, euid, suid;
+    uint32_t gid, egid, sgid;
+    uint32_t fsuid, fsgid;
+    int32_t pgid, sid;
+    uint32_t personality;
+    uint32_t no_new_privs;
+    uint32_t dumpable;
+    uint32_t child_subreaper;
+    int32_t pdeathsig;
+    uint64_t set_tid_addr;
+    uint64_t robust_head;
+    uint32_t robust_len;
+    /* 信号：阻塞集、待决集、处置表和挂起信号的 siginfo 备份。 */
+    uint64_t sig_blocked;
+    uint64_t sig_pending;
+    ssfl_sigaction_k sig_act[kSigMax + 1u];
+    uint64_t sig_info[kSigMax + 1u][16u];
+    uint64_t sig_alt_sp;
+    uint32_t sig_alt_size;
+    int32_t sig_alt_flags;
+    uint64_t sig_tramp;
+    uint64_t sig_restorer_default;
     ssfl_fd_entry fds[kMaxFd];
 };
 
@@ -287,6 +346,16 @@ static inline void ssfl_strcpy_cap(char *dst, size_t cap, const char *src)
     dst[i] = '\0';
 }
 
+static inline int32_t ssfl_memcmp(const void *a, const void *b, size_t n)
+{
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    for (size_t i = 0; i < n; i++) {
+        if (pa[i] != pb[i]) return (int32_t)pa[i] - (int32_t)pb[i];
+    }
+    return 0;
+}
+
 static inline bool ssfl_streq(const char *a, const char *b)
 {
     if (!a || !b) return false;
@@ -402,6 +471,8 @@ uint64_t ssfl_truncate_common(uint64_t upath, int32_t dirfd, int64_t len);
 uint64_t ssfl_ftruncate_common(uint64_t fd_raw, int64_t len);
 uint64_t ssfl_chmod_common(uint64_t upath, int32_t dirfd, uint64_t mode, uint64_t fd_raw, bool by_fd);
 uint64_t ssfl_chown_common(uint64_t upath, int32_t dirfd, uint64_t uid, uint64_t gid, uint64_t fd_raw, bool by_fd);
+uint64_t ssfl_utime_apply_common(uint64_t upath, int32_t dirfd,
+                                 uint64_t atime, uint64_t mtime);
 uint64_t ssfl_utimens_common(uint64_t upath, int32_t dirfd, uint64_t times_ptr);
 uint64_t ssfl_pipe_sys_common(uint64_t a0, uint64_t flags, bool pipe2);
 uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot, uint64_t flags, uint64_t fd, uint64_t offset);
@@ -444,4 +515,289 @@ uint64_t ssfl_clone_common(uint64_t flags, uint64_t stack, uint64_t ptid, uint64
 
 uint64_t ssfl_utime_common(uint64_t upath, uint64_t ubuf);
 uint64_t ssfl_utimes_common(uint64_t upath, uint64_t utv);
+
+/* ---- 信号与 signalfd（ssfl_signal.cpp） ---- */
+uint64_t ssfl_signal_post(uint64_t ret, void *frame);
+int32_t ssfl_signal_send_pid(int32_t pid, int32_t sig, int32_t code,
+                             uint64_t uaddr);
+int32_t ssfl_signal_queue_info(int32_t pid, int32_t sig, const uint8_t *info);
+uint64_t ssfl_rt_sigaction_common(uint64_t sig, uint64_t act, uint64_t oldact,
+                                  uint64_t sigsetsize);
+uint64_t ssfl_rt_sigprocmask_common(uint64_t how, uint64_t set, uint64_t oldset,
+                                    uint64_t sigsetsize);
+uint64_t ssfl_rt_sigreturn_common(void *frame);
+uint64_t ssfl_rt_sigpending_common(uint64_t set, uint64_t sigsetsize);
+uint64_t ssfl_rt_sigtimedwait_common(uint64_t set, uint64_t info,
+                                     uint64_t timeout, uint64_t sigsetsize);
+uint64_t ssfl_rt_sigqueueinfo_common(uint64_t pid, uint64_t sig, uint64_t info);
+uint64_t ssfl_rt_tgsigqueueinfo_common(uint64_t tgid, uint64_t tid,
+                                       uint64_t sig, uint64_t info);
+uint64_t ssfl_rt_sigsuspend_common(uint64_t set, uint64_t sigsetsize);
+uint64_t ssfl_sigaltstack_common2(uint64_t ss, uint64_t oldss);
+uint64_t ssfl_pause_common(void);
+uint64_t ssfl_tkill_common(uint64_t tid, uint64_t sig);
+uint64_t ssfl_tgkill_common(uint64_t tgid, uint64_t tid, uint64_t sig);
+uint64_t ssfl_signalfd_common(uint64_t fd, uint64_t mask, uint64_t siz,
+                              uint64_t flags, bool is4);
+bool ssfl_signalfd_read(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
+                        uint64_t *out);
+void ssfl_signalfd_close(int32_t id);
+void ssfl_signalfd_ref(int32_t id, int32_t delta);
+uint32_t ssfl_signalfd_poll(const ssfl_fd_meta *m, uint32_t events);
+void ssfl_signalfd_take_mask(int32_t id, uint64_t *out);
+
+/* ---- 扩展描述符分发（ssfl_ipc.cpp） ---- */
+bool ssfl_extra_read(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
+                     uint64_t *out);
+bool ssfl_extra_write(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
+                      uint64_t *out);
+bool ssfl_extra_lseek(const ssfl_fd_meta *m, int64_t offset, uint64_t whence,
+                      uint64_t *out);
+bool ssfl_extra_stat(const ssfl_fd_meta *m, ssfl_stat *st);
+bool ssfl_extra_truncate(const ssfl_fd_meta *m, int64_t len, bool *handled,
+                         uint64_t *rc);
+void ssfl_extra_close(uint8_t kind, int32_t obj_id);
+void ssfl_extra_ref(uint8_t kind, int32_t obj_id, int32_t delta);
+uint32_t ssfl_extra_poll(const ssfl_fd_meta *m, uint32_t events);
+uint64_t ssfl_extra_ioctl(const ssfl_fd_meta *m, uint64_t req, uint64_t arg,
+                          bool *handled);
+uint64_t ssfl_extra_read_pread(const ssfl_fd_meta *m, uint64_t ubuf,
+                               uint64_t count, uint64_t offset, bool *handled);
+uint64_t ssfl_extra_write_pwrite(const ssfl_fd_meta *m, uint64_t ubuf,
+                                 uint64_t count, uint64_t offset, bool *handled);
+
+/* ---- poll/select/epoll/eventfd/timerfd/inotify/mqueue/SysV IPC ---- */
+int32_t ssfl_fd_ready(const ssfl_fd_meta *m, uint32_t events);
+int32_t ssfl_poll_do(uint64_t fds_ptr, uint64_t nfds, int64_t timeout_ms);
+uint64_t ssfl_poll_common(uint64_t fds, uint64_t nfds, uint64_t timeout);
+uint64_t ssfl_select_common(uint64_t nfds, uint64_t rfds, uint64_t wfds,
+                            uint64_t efds, uint64_t timeout,
+                            uint64_t sigmask_arg, bool pselect6);
+uint64_t ssfl_ppoll_common(uint64_t fds, uint64_t nfds, uint64_t tsp,
+                           uint64_t sigmask, uint64_t sigsetsize);
+uint64_t ssfl_eventfd_common(uint64_t initval, uint64_t flags, bool is2);
+uint64_t ssfl_epoll_create_common(uint64_t size, uint64_t flags, bool is1);
+uint64_t ssfl_epoll_ctl_common(uint64_t epfd, uint64_t op, uint64_t fd,
+                               uint64_t event_ptr);
+uint64_t ssfl_epoll_wait_common(uint64_t epfd, uint64_t events, uint64_t max,
+                                uint64_t timeout, uint64_t sigmask,
+                                uint64_t sigsetsize, bool has_sigmask,
+                                bool use_timespec);
+uint64_t ssfl_timerfd_create_common(uint64_t clockid, uint64_t flags);
+uint64_t ssfl_timerfd_settime_common(uint64_t fd, uint64_t flags,
+                                     uint64_t newv, uint64_t oldv);
+uint64_t ssfl_timerfd_gettime_common(uint64_t fd, uint64_t cur);
+uint64_t ssfl_inotify_init_common(uint64_t flags, bool is1);
+uint64_t ssfl_inotify_add_common(uint64_t fd, uint64_t path, uint64_t mask);
+uint64_t ssfl_inotify_rm_common(uint64_t fd, uint64_t wd);
+void ssfl_inotify_emit(const char *vpath, uint32_t mask, const char *name);
+uint64_t ssfl_mq_open_common(uint64_t name, uint64_t oflag, uint64_t mode,
+                             uint64_t attr);
+uint64_t ssfl_mq_unlink_common(uint64_t name);
+uint64_t ssfl_mq_timedsend_common(uint64_t fd, uint64_t msg, uint64_t len,
+                                  uint64_t prio, uint64_t abs_timeout);
+uint64_t ssfl_mq_timedreceive_common(uint64_t fd, uint64_t msg, uint64_t len,
+                                     uint64_t prio_ptr, uint64_t abs_timeout);
+uint64_t ssfl_mq_notify_common(uint64_t fd, uint64_t sevp);
+uint64_t ssfl_mq_getsetattr_common(uint64_t fd, uint64_t newattr,
+                                   uint64_t oldattr);
+uint64_t ssfl_shmget_common(uint64_t key, uint64_t size, uint64_t shmflg);
+uint64_t ssfl_shmat_common(uint64_t shmid, uint64_t shmaddr, uint64_t shmflg);
+uint64_t ssfl_shmctl_common(uint64_t shmid, uint64_t cmd, uint64_t buf);
+uint64_t ssfl_shmdt_common(uint64_t addr);
+uint64_t ssfl_semget_common(uint64_t key, uint64_t nsems, uint64_t semflg);
+uint64_t ssfl_semop_common(uint64_t semid, uint64_t sops, uint64_t nsops);
+uint64_t ssfl_semtimedop_common(uint64_t semid, uint64_t sops, uint64_t nsops,
+                                uint64_t timeout);
+uint64_t ssfl_semctl_common(uint64_t semid, uint64_t semnum, uint64_t cmd,
+                            uint64_t arg);
+uint64_t ssfl_msgget_common(uint64_t key, uint64_t msgflg);
+uint64_t ssfl_msgsnd_common(uint64_t msqid, uint64_t msgp, uint64_t msgsz,
+                            uint64_t msgflg);
+uint64_t ssfl_msgrcv_common(uint64_t msqid, uint64_t msgp, uint64_t msgsz,
+                            uint64_t msgtyp, uint64_t msgflg);
+uint64_t ssfl_msgctl_common(uint64_t msqid, uint64_t cmd, uint64_t buf);
+uint64_t ssfl_ioctl_common2(uint64_t fd, uint64_t req, uint64_t arg);
+
+/* ---- 套接字（ssfl_socket.cpp） ---- */
+uint64_t ssfl_socket_common(uint64_t domain, uint64_t type, uint64_t proto);
+uint64_t ssfl_connect_common(uint64_t fd, uint64_t addr, uint64_t len);
+uint64_t ssfl_accept_common(uint64_t fd, uint64_t addr, uint64_t alen,
+                            uint64_t flags, bool is4);
+uint64_t ssfl_sendto_common(uint64_t fd, uint64_t buf, uint64_t len,
+                            uint64_t flags, uint64_t addr, uint64_t alen);
+uint64_t ssfl_recvfrom_common(uint64_t fd, uint64_t buf, uint64_t len,
+                              uint64_t flags, uint64_t addr, uint64_t alen);
+uint64_t ssfl_sendmsg_common(uint64_t fd, uint64_t msg, uint64_t flags);
+uint64_t ssfl_recvmsg_common(uint64_t fd, uint64_t msg, uint64_t flags);
+uint64_t ssfl_shutdown_common(uint64_t fd, uint64_t how);
+uint64_t ssfl_bind_common(uint64_t fd, uint64_t addr, uint64_t len);
+uint64_t ssfl_listen_common(uint64_t fd, uint64_t backlog);
+uint64_t ssfl_getsockname_common(uint64_t fd, uint64_t addr, uint64_t alen);
+uint64_t ssfl_getpeername_common(uint64_t fd, uint64_t addr, uint64_t alen);
+uint64_t ssfl_socketpair_common(uint64_t domain, uint64_t type, uint64_t proto,
+                                uint64_t sv);
+uint64_t ssfl_setsockopt_common(uint64_t fd, uint64_t level, uint64_t opt,
+                                uint64_t val, uint64_t len);
+uint64_t ssfl_getsockopt_common(uint64_t fd, uint64_t level, uint64_t opt,
+                                uint64_t val, uint64_t len_ptr);
+uint64_t ssfl_sendmmsg_common(uint64_t fd, uint64_t mmsg, uint64_t vlen,
+                              uint64_t flags);
+uint64_t ssfl_recvmmsg_common(uint64_t fd, uint64_t mmsg, uint64_t vlen,
+                              uint64_t flags, uint64_t timeout);
+bool ssfl_sock_read(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
+                    uint64_t *out);
+bool ssfl_sock_write(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
+                     uint64_t *out);
+bool ssfl_sock_stat(const ssfl_fd_meta *m, ssfl_stat *st);
+void ssfl_sock_close(int32_t id);
+void ssfl_sock_ref(int32_t id, int32_t delta);
+uint32_t ssfl_sock_poll(const ssfl_fd_meta *m, uint32_t events);
+uint64_t ssfl_sock_ioctl(const ssfl_fd_meta *m, uint64_t req, uint64_t arg,
+                         bool *handled);
+
+/* ---- 文件系统扩展与 memfd（ssfl_fs_extra.cpp） ---- */
+uint64_t ssfl_getdents_old_common(uint64_t fd, uint64_t dirp, uint64_t count);
+uint64_t ssfl_statfs_common(uint64_t path, uint64_t buf, uint64_t size,
+                            bool by_fd);
+uint64_t ssfl_mknod_common(uint64_t path, int32_t dirfd, uint64_t mode,
+                           uint64_t dev);
+uint64_t ssfl_fchownat_common(int32_t dirfd, uint64_t path, uint64_t uid,
+                              uint64_t gid, uint64_t flags);
+uint64_t ssfl_fchmodat_common(int32_t dirfd, uint64_t path, uint64_t mode,
+                              uint64_t flags);
+uint64_t ssfl_faccessat2_common(int32_t dirfd, uint64_t path, uint64_t mode,
+                                uint64_t flags);
+uint64_t ssfl_renameat2_common(int32_t od, uint64_t op, int32_t nd,
+                               uint64_t np, uint64_t flags);
+uint64_t ssfl_futimesat_common(int32_t dirfd, uint64_t path, uint64_t times);
+uint64_t ssfl_fallocate_common(uint64_t fd, uint64_t mode, uint64_t off,
+                               uint64_t len);
+uint64_t ssfl_copy_file_range_common(uint64_t fd_in, uint64_t off_in,
+                                     uint64_t fd_out, uint64_t off_out,
+                                     uint64_t len, uint64_t flags);
+uint64_t ssfl_sendfile_common(uint64_t fd_out, uint64_t fd_in,
+                              uint64_t off_ptr, uint64_t count);
+uint64_t ssfl_splice_common(uint64_t fd_in, uint64_t off_in, uint64_t fd_out,
+                            uint64_t off_out, uint64_t len, uint64_t flags);
+uint64_t ssfl_tee_common(uint64_t fd_in, uint64_t fd_out, uint64_t len,
+                         uint64_t flags);
+uint64_t ssfl_vmsplice_common(uint64_t fd, uint64_t iov, uint64_t nr,
+                              uint64_t flags);
+uint64_t ssfl_xattr_common(int32_t dirfd, uint64_t path, uint64_t name,
+                           uint64_t value, uint64_t size, uint64_t flags,
+                           uint64_t op, bool by_fd);
+uint64_t ssfl_memfd_create_common(uint64_t name, uint64_t flags);
+uint64_t ssfl_memfd_secret_common(uint64_t flags);
+bool ssfl_memfd_read(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
+                     uint64_t offset, bool has_offset, uint64_t *out);
+bool ssfl_memfd_write(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
+                      uint64_t offset, bool has_offset, uint64_t *out);
+bool ssfl_memfd_lseek(const ssfl_fd_meta *m, int64_t offset, uint64_t whence,
+                      uint64_t *out);
+bool ssfl_memfd_stat(const ssfl_fd_meta *m, ssfl_stat *st);
+bool ssfl_memfd_truncate(const ssfl_fd_meta *m, int64_t len, uint64_t *rc);
+void ssfl_memfd_close(int32_t id);
+void ssfl_memfd_ref(int32_t id, int32_t delta);
+uint32_t ssfl_memfd_poll(const ssfl_fd_meta *m, uint32_t events);
+
+/* ---- 杂项系统调用（ssfl_misc.cpp） ---- */
+uint64_t ssfl_time_common(uint64_t tloc);
+uint64_t ssfl_settimeofday_common(uint64_t tv, uint64_t tz);
+uint64_t ssfl_clock_settime_common(uint64_t clkid, uint64_t tp);
+uint64_t ssfl_adjtimex_common(uint64_t tx);
+uint64_t ssfl_clock_adjtime_common(uint64_t clkid, uint64_t tx);
+uint64_t ssfl_getitimer_common(uint64_t which, uint64_t cur);
+uint64_t ssfl_setitimer_common(uint64_t which, uint64_t newv, uint64_t oldv);
+uint64_t ssfl_alarm_common(uint64_t seconds);
+uint64_t ssfl_personality_common(uint64_t persona);
+uint64_t ssfl_prctl_common2(uint64_t opt, uint64_t a1, uint64_t a2,
+                            uint64_t a3, uint64_t a4);
+uint64_t ssfl_setrlimit_common(uint64_t res, uint64_t rlim);
+uint64_t ssfl_sched_setparam_common(uint64_t pid, uint64_t param);
+uint64_t ssfl_sched_setscheduler_common(uint64_t pid, uint64_t pol,
+                                        uint64_t param);
+uint64_t ssfl_sched_getscheduler_common(uint64_t pid);
+uint64_t ssfl_sched_setaffinity_common(uint64_t pid, uint64_t size,
+                                       uint64_t mask);
+uint64_t ssfl_sched_attr_common(uint64_t pid, uint64_t attr, uint64_t size,
+                                bool set);
+uint64_t ssfl_getpriority_common(uint64_t which, uint64_t who);
+uint64_t ssfl_setpriority_common(uint64_t which, uint64_t who, uint64_t prio);
+uint64_t ssfl_getgroups_common2(uint64_t size, uint64_t list);
+uint64_t ssfl_setgroups_common(uint64_t size, uint64_t list);
+uint64_t ssfl_capget_common(uint64_t hdr, uint64_t data);
+uint64_t ssfl_capset_common(uint64_t hdr, uint64_t data);
+uint64_t ssfl_waitid_common(uint64_t which, uint64_t pid, uint64_t info,
+                            uint64_t options, uint64_t rusage);
+uint64_t ssfl_close_range_common(uint64_t first, uint64_t last, uint64_t flags);
+uint64_t ssfl_dup3_common(uint64_t oldfd, uint64_t newfd, uint64_t flags);
+uint64_t ssfl_execveat_common(uint64_t dirfd, uint64_t path, uint64_t argv,
+                              uint64_t envp, uint64_t flags);
+uint64_t ssfl_clone3_common(uint64_t uargs, uint64_t size, void *frame);
+uint64_t ssfl_tkill_tgkill_check(uint64_t tgid, uint64_t tid, uint64_t sig,
+                                 bool check_tgid);
+uint64_t ssfl_process_vm_common(uint64_t pid, uint64_t local_iov,
+                                uint64_t liovcnt, uint64_t remote_iov,
+                                uint64_t riovcnt, uint64_t flags,
+                                bool write_remote);
+uint64_t ssfl_process_madvise_common(uint64_t pidfd, uint64_t iov, uint64_t cnt,
+                                     uint64_t advice, uint64_t flags);
+uint64_t ssfl_kcmp_common(uint64_t pid1, uint64_t pid2, uint64_t type,
+                          uint64_t idx1, uint64_t idx2);
+uint64_t ssfl_membarrier_common(uint64_t cmd, uint64_t flags, uint64_t cpu);
+uint64_t ssfl_rseq_common(uint64_t rseq, uint64_t len, uint64_t sig,
+                          uint64_t flags);
+uint64_t ssfl_cachestat_common(uint64_t fd, uint64_t cstat_range,
+                               uint64_t cstat, uint64_t flags);
+uint64_t ssfl_map_shadow_stack_common(uint64_t addr, uint64_t size,
+                                      uint64_t flags);
+uint64_t ssfl_set_numa_stub(uint64_t a0, uint64_t a1, uint64_t a2,
+                            uint64_t a3, uint64_t a4);
+uint64_t ssfl_sethostname_common(uint64_t name, uint64_t len, bool domain);
+uint64_t ssfl_keyctl_common(uint64_t op, uint64_t a2, uint64_t a3,
+                            uint64_t a4, uint64_t a5);
+uint64_t ssfl_add_key_common(uint64_t type, uint64_t desc, uint64_t payload,
+                             uint64_t plen, uint64_t ringid);
+uint64_t ssfl_request_key_common(uint64_t type, uint64_t desc, uint64_t callout,
+                                 uint64_t dest);
+uint64_t ssfl_fsopen_like(uint64_t a0, uint64_t a1, uint64_t a2,
+                          uint64_t a3, uint64_t a4);
+void ssfl_misc_itimers_tick(void);
+uint64_t ssfl_timer_create_common(uint64_t clkid, uint64_t sevp, uint64_t tidp);
+uint64_t ssfl_timer_settime_common(uint64_t tid, uint64_t flags, uint64_t newv,
+                                   uint64_t oldv);
+uint64_t ssfl_timer_gettime_common(uint64_t tid, uint64_t cur);
+uint64_t ssfl_timer_getoverrun_common(uint64_t tid);
+uint64_t ssfl_timer_delete_common(uint64_t tid);
+uint64_t ssfl_clock_nanosleep_common(uint64_t clkid, uint64_t flags,
+                                     uint64_t req, uint64_t rem);
+uint64_t ssfl_pidfd_open_common(uint64_t pid, uint64_t flags);
+uint64_t ssfl_pidfd_send_signal_common(uint64_t pidfd, uint64_t sig,
+                                       uint64_t info, uint64_t flags);
+uint64_t ssfl_pidfd_getfd_common(uint64_t pidfd, uint64_t targetfd,
+                                 uint64_t flags);
+uint64_t ssfl_setuid_common(uint64_t uid);
+uint64_t ssfl_setgid_common(uint64_t gid);
+uint64_t ssfl_setreuid_common(uint64_t ruid, uint64_t euid);
+uint64_t ssfl_setregid_common(uint64_t rgid, uint64_t egid);
+uint64_t ssfl_setresuid_common(uint64_t r, uint64_t e, uint64_t s);
+uint64_t ssfl_setresgid_common(uint64_t r, uint64_t e, uint64_t s);
+uint64_t ssfl_getresgid_common(uint64_t r, uint64_t e, uint64_t s);
+uint64_t ssfl_setfsuid_common(uint64_t uid);
+uint64_t ssfl_setfsgid_common(uint64_t gid);
+uint64_t ssfl_getuid_common(void);
+uint64_t ssfl_geteuid_common(void);
+uint64_t ssfl_getgid_common(void);
+uint64_t ssfl_getegid_common(void);
+uint64_t ssfl_setpgid_common(uint64_t pid, uint64_t pgid);
+uint64_t ssfl_getpgid_common(uint64_t pid);
+uint64_t ssfl_setsid_common(void);
+uint64_t ssfl_getsid_common(uint64_t pid);
+uint64_t ssfl_flock_common(uint64_t fd, uint64_t op);
+uint64_t ssfl_fadvise_common(uint64_t fd, uint64_t off, uint64_t len,
+                             uint64_t advice);
+uint64_t ssfl_ustat_common(uint64_t dev, uint64_t ubuf);
+uint64_t ssfl_sched_priority_max_common(uint64_t policy);
+uint64_t ssfl_sched_priority_min_common(uint64_t policy);
 #endif

@@ -15,7 +15,9 @@ MOD_OBJDIR := obj
 MOD_OUTDIR := $(KERNEL_DIR)/bin-$(KARCH)/modules
 MOD_OUT := $(MOD_OUTDIR)/ssfl_linux.ko
 MOD_SRCS := module/ssfl_core.cpp module/ssfl_vfs.cpp module/ssfl_fileops.cpp \
-            module/ssfl_mem.cpp module/ssfl_proc.cpp module/ssfl_entries.cpp \
+            module/ssfl_mem.cpp module/ssfl_proc.cpp module/ssfl_signal.cpp \
+            module/ssfl_ipc.cpp module/ssfl_socket.cpp module/ssfl_fs_extra.cpp \
+            module/ssfl_misc.cpp module/ssfl_entries.cpp \
             module/ssfl_syscall_table.cpp
 MOD_OBJS := $(patsubst module/%.cpp,$(MOD_OBJDIR)/%.cxx.o,$(MOD_SRCS))
 
@@ -35,8 +37,10 @@ MOD_CXXFLAGS := -std=gnu++17 -O2 -g \
     -isystem $(SS_BUILD_DIR)/ablib/freestndchdrs/$(KARCH)/include \
     -Iinclude -Imodule
 MOD_LDFLAGS := -m elf_x86_64 -r
+HOSTCC ?= gcc
+AUDIT_BIN := $(MOD_OBJDIR)/ssfl_audit
 
-.PHONY: all clean check
+.PHONY: all clean check audit
 all: $(MOD_OUT)
 
 $(MOD_OBJDIR)/%.cxx.o: module/%.cpp module/ssfl_internal.h include/ssfl_linux.h
@@ -49,12 +53,23 @@ $(MOD_OUT): $(MOD_OBJS)
 	@echo KMOD-LD $@
 	@$(KLD) $(MOD_LDFLAGS) -o $@ $(MOD_OBJS)
 
-check: $(MOD_OUT)
+$(AUDIT_BIN): tools/ssfl_audit.c
+	@mkdir -p $(dir $@)
+	@echo HOSTCC $<
+	@$(HOSTCC) -std=c11 -O2 -Wall -Wextra -o $@ $<
+
+check: $(MOD_OUT) $(AUDIT_BIN)
 	@echo "== SSFL kmod reloc check =="
 	@bad=$$(readelf -rW "$(MOD_OUT)" | grep -oE 'R_X86_64_[A-Z0-9_]+' | \
 	    grep -vE '^R_X86_64_(64|PC32|PLT32|32|32S)$$' | sort -u); \
 	if [ -n "$$bad" ]; then echo "[FAIL] $(MOD_OUT): $$bad"; exit 1; fi; \
 	echo "[OK] $(MOD_OUT)"
+	@$(AUDIT_BIN) manifest/ssfl_syscalls.tsv include/ssfl_linux.h \
+	    module/ssfl_entries.cpp module/ssfl_syscall_table.cpp
+
+audit: $(AUDIT_BIN)
+	@$(AUDIT_BIN) manifest/ssfl_syscalls.tsv include/ssfl_linux.h \
+	    module/ssfl_entries.cpp module/ssfl_syscall_table.cpp
 
 clean:
 	rm -rf $(MOD_OBJDIR) $(MOD_OUT)

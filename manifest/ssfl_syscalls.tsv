@@ -1,0 +1,374 @@
+# 编号	名称	类别	状态	说明
+0	read	文件与目录	完整	从文件描述符读取数据
+1	write	文件与目录	完整	向文件描述符写入数据
+2	open	文件与目录	完整	打开文件
+3	close	文件与目录	完整	关闭描述符
+4	stat	文件与目录	完整	读取路径状态
+5	fstat	文件与目录	完整	读取描述符状态
+6	lstat	文件与目录	完整	读取符号链接自身状态
+7	poll	定时与事件	完整	轮询描述符事件
+8	lseek	文件与目录	完整	调整文件偏移
+9	mmap	内存	完整	建立内存映射
+10	mprotect	内存	完整	修改映射权限
+11	munmap	内存	完整	解除内存映射
+12	brk	内存	完整	调整堆断点
+13	rt_sigaction	信号	完整	设置信号处理动作
+14	rt_sigprocmask	信号	完整	设置或查询信号屏蔽字
+15	rt_sigreturn	信号	完整	从信号帧恢复上下文
+16	ioctl	文件与目录	完整	设备相关控制
+17	pread64	文件与目录	完整	带偏移读取
+18	pwrite64	文件与目录	完整	带偏移写入
+19	readv	文件与目录	完整	向量读取
+20	writev	文件与目录	完整	向量写入
+21	access	文件与目录	完整	检查路径访问权限
+22	pipe	IPC	完整	创建管道
+23	select	定时与事件	完整	同步多路复用
+24	sched_yield	进程	完整	让出处理器
+25	mremap	内存	完整	重映射内存区间
+26	msync	内存	简化	同步映射到文件
+27	mincore	内存	完整	查询页面驻留状态
+28	madvise	内存	简化	给出映射使用建议
+29	shmget	IPC	完整	取得共享内存标识
+30	shmat	IPC	完整	附加共享内存
+31	shmctl	IPC	完整	控制共享内存
+32	dup	文件与目录	完整	复制描述符
+33	dup2	文件与目录	完整	复制到指定描述符号
+34	pause	进程	完整	暂停并等待信号
+35	nanosleep	定时与事件	完整	睡眠指定时长
+36	getitimer	定时与事件	完整	读取间隔定时器
+37	alarm	定时与事件	完整	设置秒级闹钟
+38	setitimer	定时与事件	完整	设置间隔定时器
+39	getpid	进程	完整	取得进程标识
+40	sendfile	文件与目录	完整	在两描述符间复制数据
+41	socket	网络	完整	创建套接字
+42	connect	网络	完整	连接套接字
+43	accept	网络	完整	接受连接
+44	sendto	网络	完整	发送数据报
+45	recvfrom	网络	完整	接收数据报
+46	sendmsg	网络	完整	按消息发送
+47	recvmsg	网络	完整	按消息接收
+48	shutdown	网络	完整	关闭套接字通道
+49	bind	网络	完整	绑定套接字地址
+50	listen	网络	完整	监听套接字
+51	getsockname	网络	完整	查询本端地址
+52	getpeername	网络	完整	查询对端地址
+53	socketpair	网络	完整	创建套接字对
+54	setsockopt	网络	完整	设置套接字选项
+55	getsockopt	网络	完整	读取套接字选项
+56	clone	进程	完整	创建进程或线程
+57	fork	进程	完整	复制调用进程
+58	vfork	进程	完整	轻量复制调用进程
+59	execve	进程	完整	执行新程序
+60	exit	进程	完整	结束当前进程
+61	wait4	进程	完整	等待子进程状态
+62	kill	进程	完整	向进程发送信号
+63	uname	系统信息	完整	读取系统名称信息
+64	semget	IPC	完整	取得信号量集
+65	semop	IPC	完整	执行信号量操作
+66	semctl	IPC	完整	控制信号量集
+67	shmdt	IPC	完整	分离共享内存
+68	msgget	IPC	完整	取得消息队列
+69	msgsnd	IPC	完整	发送消息
+70	msgrcv	IPC	完整	接收消息
+71	msgctl	IPC	完整	控制消息队列
+72	fcntl	文件与目录	完整	描述符控制
+73	flock	文件与目录	完整	管理文件锁
+74	fsync	文件与目录	简化	同步文件数据与元数据
+75	fdatasync	文件与目录	简化	同步文件数据
+76	truncate	文件与目录	完整	按路径截断文件
+77	ftruncate	文件与目录	完整	按描述符截断文件
+78	getdents	文件与目录	完整	枚举目录项
+79	getcwd	文件与目录	完整	读取当前工作目录
+80	chdir	文件与目录	完整	切换工作目录
+81	fchdir	文件与目录	完整	按描述符切换工作目录
+82	rename	文件与目录	完整	重命名路径
+83	mkdir	文件与目录	完整	创建目录
+84	rmdir	文件与目录	完整	删除目录
+85	creat	文件与目录	完整	创建并打开文件
+86	link	文件与目录	完整	创建硬链接
+87	unlink	文件与目录	完整	删除文件
+88	symlink	文件与目录	完整	创建符号链接
+89	readlink	文件与目录	完整	读取符号链接目标
+90	chmod	文件与目录	完整	修改路径权限位
+91	fchmod	文件与目录	完整	修改描述符权限位
+92	chown	文件与目录	完整	修改路径属主
+93	fchown	文件与目录	完整	修改描述符属主
+94	lchown	文件与目录	完整	修改链接自身属主
+95	umask	进程	完整	设置并返回文件创建掩码
+96	gettimeofday	定时与事件	完整	读取当前时间
+97	getrlimit	进程	完整	读取资源限制
+98	getrusage	进程	完整	读取资源用量
+99	sysinfo	系统信息	完整	读取系统统计
+100	times	进程	完整	读取进程时间
+101	ptrace	安全与审计	受限	进程跟踪请求（需权限）
+102	getuid	进程	完整	取得实际用户标识
+103	syslog	系统控制	受限	内核日志请求（需权限）
+104	getgid	进程	完整	取得实际组标识
+105	setuid	进程	完整	设置用户标识
+106	setgid	进程	完整	设置组标识
+107	geteuid	进程	完整	取得有效用户标识
+108	getegid	进程	完整	取得有效组标识
+109	setpgid	进程	完整	设置进程组
+110	getppid	进程	完整	取得父进程标识
+111	getpgrp	进程	完整	取得进程组标识
+112	setsid	进程	完整	创建会话
+113	setreuid	进程	完整	设置实际与有效用户标识
+114	setregid	进程	完整	设置实际与有效组标识
+115	getgroups	进程	完整	取得补充组列表
+116	setgroups	进程	完整	设置补充组列表
+117	setresuid	进程	完整	设置实际有效保存用户标识
+118	getresuid	进程	完整	取得实际有效保存用户标识
+119	setresgid	进程	完整	设置实际有效保存组标识
+120	getresgid	进程	完整	取得实际有效保存组标识
+121	getpgid	进程	完整	取得指定进程组
+122	setfsuid	进程	完整	设置文件系统用户标识
+123	setfsgid	进程	完整	设置文件系统组标识
+124	getsid	进程	完整	取得会话标识
+125	capget	进程	完整	取得能力位
+126	capset	进程	完整	设置能力位
+127	rt_sigpending	信号	完整	查询未决信号
+128	rt_sigtimedwait	信号	完整	等待并取出定时信号
+129	rt_sigqueueinfo	信号	完整	向进程排队信号
+130	rt_sigsuspend	信号	完整	挂起并等待信号
+131	sigaltstack	信号	完整	设置备用信号栈
+132	utime	文件与目录	完整	按路径设置访问时间
+133	mknod	文件与目录	完整	创建设备或特殊节点
+134	uselib	废弃	废弃	Linux 已废弃的库加载调用
+135	personality	进程	完整	读取执行域标志
+136	ustat	文件系统	完整	读取文件系统统计（旧接口）
+137	statfs	文件系统	完整	读取挂载点统计
+138	fstatfs	文件系统	完整	按描述符读取挂载点统计
+139	sysfs	废弃	废弃	Linux 已废弃的系统文件调用
+140	getpriority	进程	完整	取得进程优先级
+141	setpriority	进程	完整	设置进程优先级
+142	sched_setparam	进程	完整	设置调度参数
+143	sched_getparam	进程	完整	读取调度参数
+144	sched_setscheduler	进程	完整	设置调度策略
+145	sched_getscheduler	进程	完整	读取调度策略
+146	sched_get_priority_max	进程	完整	取得静态优先级上限
+147	sched_get_priority_min	进程	完整	取得静态优先级下限
+148	sched_rr_get_interval	进程	完整	读取轮转时间片
+149	mlock	内存	简化	锁定内存区间
+150	munlock	内存	简化	解除内存锁定
+151	mlockall	内存	简化	锁定全部内存
+152	munlockall	内存	简化	解除全部内存锁定
+153	vhangup	系统控制	受限	挂断虚拟终端（需权限）
+154	modify_ldt	系统控制	受限	修改局部描述符表（需权限）
+155	pivot_root	文件系统	受限	切换根挂载点（需权限）
+156	_sysctl	废弃	废弃	Linux 已废弃的内核参数调用
+157	prctl	进程	完整	进程控制请求
+158	arch_prctl	进程	完整	架构相关控制
+159	adjtimex	定时与事件	完整	调整系统时钟
+160	setrlimit	进程	完整	设置资源限制
+161	chroot	文件系统	受限	切换根目录（需权限）
+162	sync	文件与目录	简化	刷新全部文件数据
+163	acct	系统控制	受限	进程记账控制（需权限）
+164	settimeofday	定时与事件	完整	设置系统时间
+165	mount	文件系统	受限	挂载文件系统（需权限）
+166	umount2	文件系统	受限	卸载文件系统（需权限）
+167	swapon	文件系统	受限	启用交换区（需权限）
+168	swapoff	文件系统	受限	停用交换区（需权限）
+169	reboot	系统控制	受限	重启系统（需权限）
+170	sethostname	进程	完整	设置主机名
+171	setdomainname	进程	完整	设置域名
+172	iopl	系统控制	受限	设置端口输入输出权限（需权限）
+173	ioperm	系统控制	受限	设置端口访问权限（需权限）
+174	create_module	废弃	废弃	Linux 已废弃的模块创建调用
+175	init_module	安全与审计	受限	加载内核模块（需权限）
+176	delete_module	安全与审计	受限	卸载内核模块（需权限）
+177	get_kernel_syms	废弃	废弃	Linux 已废弃的内核符号调用
+178	query_module	废弃	废弃	Linux 已废弃的模块查询调用
+179	quotactl	文件系统	受限	磁盘配额控制（需权限）
+180	nfsservctl	废弃	废弃	Linux 已废弃的网络文件系统调用
+181	getpmsg	废弃	废弃	Linux 已废弃的消息读取调用
+182	putpmsg	废弃	废弃	Linux 已废弃的消息写入调用
+183	afs_syscall	废弃	废弃	Linux 已废弃的分布式文件系统调用
+184	tuxcall	废弃	废弃	Linux 已废弃的兼容调用
+185	security	废弃	废弃	Linux 已废弃的安全调用
+186	gettid	进程	完整	取得线程标识
+187	readahead	文件与目录	简化	预读文件内容
+188	setxattr	文件与目录	完整	设置扩展属性
+189	lsetxattr	文件与目录	完整	设置链接扩展属性
+190	fsetxattr	文件与目录	完整	设置描述符扩展属性
+191	getxattr	文件与目录	完整	读取扩展属性
+192	lgetxattr	文件与目录	完整	读取链接扩展属性
+193	fgetxattr	文件与目录	完整	读取描述符扩展属性
+194	listxattr	文件与目录	完整	列出扩展属性名
+195	llistxattr	文件与目录	完整	列出链接扩展属性名
+196	flistxattr	文件与目录	完整	列出描述符扩展属性名
+197	removexattr	文件与目录	完整	删除扩展属性
+198	lremovexattr	文件与目录	完整	删除链接扩展属性
+199	fremovexattr	文件与目录	完整	删除描述符扩展属性
+200	tkill	进程	完整	向线程发送信号
+201	time	定时与事件	完整	读取秒级时间
+202	futex	IPC	完整	等待或唤醒地址值
+203	sched_setaffinity	进程	完整	设置处理器亲和性
+204	sched_getaffinity	进程	完整	读取处理器亲和性
+205	set_thread_area	废弃	废弃	Linux 已废弃的线程局部存储调用
+206	io_setup	文件与目录	受限	创建异步输入输出上下文
+207	io_destroy	文件与目录	受限	销毁异步输入输出上下文
+208	io_getevents	文件与目录	受限	读取异步输入输出事件
+209	io_submit	文件与目录	受限	提交异步输入输出请求
+210	io_cancel	文件与目录	受限	取消异步输入输出请求
+211	get_thread_area	废弃	废弃	Linux 已废弃的线程局部存储调用
+212	lookup_dcookie	废弃	废弃	Linux 已废弃的目录缓存查询调用
+213	epoll_create	定时与事件	完整	创建事件轮询描述符
+214	epoll_ctl_old	废弃	废弃	Linux 已废弃的旧事件控制调用
+215	epoll_wait_old	废弃	废弃	Linux 已废弃的旧事件等待调用
+216	remap_file_pages	废弃	废弃	Linux 已废弃的文件重映射调用
+217	getdents64	文件与目录	完整	枚举目录项（ext2 风格）
+218	set_tid_address	进程	完整	设置线程标识地址
+219	restart_syscall	信号	受限	重启被中断的系统调用
+220	semtimedop	IPC	完整	带超时信号量操作
+221	fadvise64	文件与目录	完整	给出文件访问建议
+222	timer_create	定时与事件	完整	创建 POSIX 定时器
+223	timer_settime	定时与事件	完整	设置 POSIX 定时器
+224	timer_gettime	定时与事件	完整	读取 POSIX 定时器
+225	timer_getoverrun	定时与事件	完整	读取定时器超限次数
+226	timer_delete	定时与事件	完整	删除 POSIX 定时器
+227	clock_settime	定时与事件	完整	设置指定时钟
+228	clock_gettime	定时与事件	完整	读取指定时钟
+229	clock_getres	定时与事件	完整	读取时钟分辨率
+230	clock_nanosleep	定时与事件	完整	按指定时钟睡眠
+231	exit_group	进程	完整	结束全部线程
+232	epoll_wait	定时与事件	完整	等待事件轮询
+233	epoll_ctl	定时与事件	完整	控制事件轮询
+234	tgkill	进程	完整	向线程组发送信号
+235	utimes	文件与目录	完整	按路径设置时间
+236	vserver	废弃	废弃	Linux 已废弃的虚拟服务器调用
+237	mbind	内存	受限	设置内存绑定策略
+238	set_mempolicy	内存	受限	设置内存节点策略
+239	get_mempolicy	内存	受限	读取内存节点策略
+240	mq_open	IPC	完整	打开 POSIX 消息队列
+241	mq_unlink	IPC	完整	删除 POSIX 消息队列
+242	mq_timedsend	IPC	完整	带超时发送消息队列消息
+243	mq_timedreceive	IPC	完整	带超时接收消息队列消息
+244	mq_notify	IPC	完整	设置消息队列通知
+245	mq_getsetattr	IPC	完整	读取或设置消息队列属性
+246	kexec_load	安全与审计	受限	加载崩溃内核（需权限）
+247	waitid	进程	完整	等待子进程状态（扩展接口）
+248	add_key	安全与审计	完整	添加内核密钥
+249	request_key	安全与审计	完整	请求内核密钥
+250	keyctl	安全与审计	完整	控制内核密钥
+251	ioprio_set	进程	简化	设置输入输出优先级
+252	ioprio_get	进程	简化	读取输入输出优先级
+253	inotify_init	文件与目录	完整	创建 inotify 实例
+254	inotify_add_watch	文件与目录	完整	添加 inotify 监视
+255	inotify_rm_watch	文件与目录	完整	移除 inotify 监视
+256	migrate_pages	内存	受限	迁移进程内存页
+257	openat	文件与目录	完整	按目录描述符打开文件
+258	mkdirat	文件与目录	完整	按目录描述符创建目录
+259	mknodat	文件与目录	完整	按目录描述符创建设备节点
+260	fchownat	文件与目录	完整	按目录描述符修改属主
+261	futimesat	文件与目录	完整	按目录描述符设置访问时间
+262	newfstatat	文件与目录	完整	按目录描述符读取路径状态
+263	unlinkat	文件与目录	完整	按目录描述符删除路径
+264	renameat	文件与目录	完整	按目录描述符重命名
+265	linkat	文件与目录	完整	按目录描述符创建硬链接
+266	symlinkat	文件与目录	完整	按目录描述符创建符号链接
+267	readlinkat	文件与目录	完整	按目录描述符读取链接目标
+268	fchmodat	文件与目录	完整	按目录描述符修改权限位
+269	faccessat	文件与目录	完整	按目录描述符检查访问权限
+270	pselect6	定时与事件	完整	同步多路复用（信号掩码版）
+271	ppoll	定时与事件	完整	轮询描述符（纳秒超时版）
+272	unshare	进程	受限	解除命名空间共享（需权限）
+273	set_robust_list	进程	完整	设置健壮互斥量链表
+274	get_robust_list	进程	完整	读取健壮互斥量链表
+275	splice	文件与目录	完整	在两描述符间拼接数据
+276	tee	文件与目录	完整	复制管道数据
+277	sync_file_range	文件与目录	简化	同步文件区间
+278	vmsplice	文件与目录	完整	把用户页拼接到管道
+279	move_pages	内存	受限	移动进程内存页
+280	utimensat	文件与目录	完整	按路径设置纳秒时间
+281	epoll_pwait	定时与事件	完整	等待事件轮询（信号掩码版）
+282	signalfd	信号	完整	创建信号描述符
+283	timerfd_create	定时与事件	完整	创建定时器描述符
+284	eventfd	定时与事件	完整	创建事件计数描述符
+285	fallocate	文件与目录	完整	预分配或调整文件空间
+286	timerfd_settime	定时与事件	完整	设置定时器描述符
+287	timerfd_gettime	定时与事件	完整	读取定时器描述符
+288	accept4	网络	完整	接受连接（带标志）
+289	signalfd4	信号	完整	创建信号描述符（带标志）
+290	eventfd2	定时与事件	完整	创建事件计数描述符（带标志）
+291	epoll_create1	定时与事件	完整	创建事件轮询描述符（带标志）
+292	dup3	文件与目录	完整	复制描述符到指定位置
+293	pipe2	IPC	完整	创建管道（带标志）
+294	inotify_init1	文件与目录	完整	创建 inotify 实例（带标志）
+295	preadv	文件与目录	完整	带偏移向量读取
+296	pwritev	文件与目录	完整	带偏移向量写入
+297	rt_tgsigqueueinfo	信号	完整	向线程组排队信号
+298	perf_event_open	安全与审计	受限	打开性能事件（需权限）
+299	recvmmsg	网络	完整	批量接收消息
+300	fanotify_init	安全与审计	受限	初始化 fanotify（需权限）
+301	fanotify_mark	安全与审计	受限	添加 fanotify 标记（需权限）
+302	prlimit64	进程	完整	按进程设置资源限制
+303	name_to_handle_at	文件系统	受限	取得文件句柄
+304	open_by_handle_at	文件系统	受限	按文件句柄打开文件
+305	clock_adjtime	定时与事件	完整	调整指定时钟
+306	syncfs	文件与目录	简化	同步指定文件系统
+307	sendmmsg	网络	完整	批量发送消息
+308	setns	进程	受限	加入命名空间（需权限）
+309	getcpu	系统信息	完整	读取当前处理器与节点
+310	process_vm_readv	内存	完整	读取其他进程内存
+311	process_vm_writev	内存	完整	写入其他进程内存
+312	kcmp	进程	完整	比较进程内核对象
+313	finit_module	安全与审计	受限	按描述符加载内核模块（需权限）
+314	sched_setattr	进程	完整	设置调度属性
+315	sched_getattr	进程	完整	读取调度属性
+316	renameat2	文件与目录	完整	按目录描述符重命名（带标志）
+317	seccomp	安全与审计	简化	配置系统调用过滤
+318	getrandom	系统信息	完整	读取随机字节
+319	memfd_create	内存	完整	创建内存文件
+320	kexec_file_load	安全与审计	受限	加载内核镜像（需权限）
+321	bpf	安全与审计	受限	执行过滤器程序（需权限）
+322	execveat	进程	完整	按目录描述符执行程序
+323	userfaultfd	内存	受限	创建用户态缺页描述符
+324	membarrier	IPC	完整	执行内存屏障
+325	mlock2	内存	简化	锁定内存区间（带标志）
+326	copy_file_range	文件与目录	完整	在两文件间复制区间
+327	preadv2	文件与目录	完整	带标志向量读取
+328	pwritev2	文件与目录	完整	带标志向量写入
+329	pkey_mprotect	内存	简化	按保护键修改映射权限
+330	pkey_alloc	内存	受限	分配保护键
+331	pkey_free	内存	受限	释放保护键
+332	statx	文件与目录	完整	读取扩展路径状态
+333	io_pgetevents	文件与目录	受限	批量读取异步输入输出事件
+334	rseq	IPC	完整	重启可重启序列
+424	pidfd_send_signal	进程	完整	通过进程描述符发送信号
+425	io_uring_setup	安全与审计	受限	创建 io_uring 实例
+426	io_uring_enter	安全与审计	受限	提交 io_uring 请求
+427	io_uring_register	安全与审计	受限	注册 io_uring 资源
+428	open_tree	文件与目录	受限	打开挂载树节点
+429	move_mount	文件与目录	受限	移动挂载点
+430	fsopen	文件与目录	完整	创建文件系统上下文
+431	fsconfig	文件与目录	完整	配置文件系统上下文
+432	fsmount	文件与目录	完整	创建挂载对象
+433	fspick	文件与目录	完整	选取挂载点
+434	pidfd_open	进程	完整	按进程标识取得描述符
+435	clone3	进程	完整	创建进程（扩展结构）
+436	close_range	文件与目录	完整	关闭区间描述符
+437	openat2	文件与目录	完整	打开文件（扩展结构）
+438	pidfd_getfd	进程	完整	取得其他进程描述符
+439	faccessat2	文件与目录	完整	检查访问权限（标志版）
+440	process_madvise	内存	完整	对进程内存给出建议
+441	epoll_pwait2	定时与事件	完整	等待事件轮询（纳秒超时版）
+442	mount_setattr	文件系统	受限	修改挂载属性
+443	quotactl_fd	文件系统	受限	按描述符控制配额
+444	landlock_create_ruleset	安全与审计	受限	创建 landlock 规则集
+445	landlock_add_rule	安全与审计	受限	添加 landlock 规则
+446	landlock_restrict_self	安全与审计	受限	限制自身 landlock 规则
+447	memfd_secret	内存	完整	创建秘密内存文件
+448	process_mrelease	内存	受限	释放进程内存
+449	futex_waitv	IPC	受限	等待多个 futex
+450	set_mempolicy_home_node	内存	受限	设置内存策略主节点
+451	cachestat	文件系统	完整	读取文件页缓存统计
+452	fchmodat2	文件与目录	完整	按目录描述符修改权限（标志版）
+453	map_shadow_stack	内存	完整	映射影子栈
+454	futex_wake	IPC	完整	唤醒 futex 等待者
+455	futex_wait	IPC	完整	等待 futex
+456	futex_requeue	IPC	完整	重排队 futex 等待者
+457	statmount	文件系统	受限	读取挂载状态
+458	listmount	文件系统	受限	列出挂载点
+459	lsm_get_self_attr	安全与审计	受限	读取进程安全属性
+460	lsm_set_self_attr	安全与审计	受限	设置进程安全属性
+461	lsm_list_modules	安全与审计	受限	列出安全模块

@@ -242,6 +242,7 @@ int32_t ssfl_classify_vpath(const char *vpath, ssfl_path_info *pi)
     if (ssfl_streq(vpath, "/dev/urandom") || ssfl_streq(vpath, "/dev/random")) {
         pi->kind = SSFL_VK_DEV_URANDOM; return 0;
     }
+    if (ssfl_streq(vpath, "/dev/full")) { pi->kind = SSFL_VK_DEV_FULL; return 0; }
     if (ssfl_streq(vpath, "/proc") || ssfl_has_prefix(vpath, "/proc/")) {
         if (ssfl_streq(vpath, "/proc")) {
             pi->kind = SSFL_VK_VDIR; pi->vdir = SSFL_VD_PROC; return 0;
@@ -361,6 +362,7 @@ void ssfl_dev_stat(const char *vpath, uint8_t kind, ssfl_stat *st)
     uint64_t minor = 3u;
     if (kind == SSFL_VK_DEV_ZERO) minor = 5u;
     else if (kind == SSFL_VK_DEV_URANDOM) minor = 9u;
+    else if (kind == SSFL_VK_DEV_FULL) minor = 7u;
     ssfl_fill_stat_full(st, kS_IFCHR | 0666u, 0,
                         ssfl_hash_path(vpath), 1u, (1ull << 8) | minor);
 }
@@ -407,9 +409,15 @@ int32_t ssfl_stat_from_meta(const ssfl_fd_meta *m, ssfl_stat *st)
         return 0;
     }
     if (m->kind == SSFL_VK_DEV_NULL || m->kind == SSFL_VK_DEV_ZERO ||
-        m->kind == SSFL_VK_DEV_URANDOM) {
+        m->kind == SSFL_VK_DEV_URANDOM || m->kind == SSFL_VK_DEV_FULL) {
         ssfl_dev_stat(m->vpath, m->kind, st);
         return 0;
+    }
+    if (m->kind == SSFL_VK_MEMFD || m->kind == SSFL_VK_EVENTFD ||
+        m->kind == SSFL_VK_TIMERFD || m->kind == SSFL_VK_EPOLL ||
+        m->kind == SSFL_VK_SIGNALFD || m->kind == SSFL_VK_INOTIFY ||
+        m->kind == SSFL_VK_SOCKET || m->kind == SSFL_VK_MQ) {
+        if (ssfl_extra_stat(m, st)) return 0;
     }
     if (m->kind == SSFL_VK_REAL) {
         char rp[kPathMax];
@@ -452,7 +460,7 @@ int32_t ssfl_stat_from_pathinfo(const ssfl_path_info *pi, bool follow,
         return 0;
     }
     if (pi->kind == SSFL_VK_DEV_NULL || pi->kind == SSFL_VK_DEV_ZERO ||
-        pi->kind == SSFL_VK_DEV_URANDOM) {
+        pi->kind == SSFL_VK_DEV_URANDOM || pi->kind == SSFL_VK_DEV_FULL) {
         ssfl_dev_stat(pi->vpath, pi->kind, st);
         return 0;
     }
@@ -492,7 +500,7 @@ int32_t ssfl_open_common(uint64_t upath, int32_t dirfd, uint64_t flags,
         return rc < 0 ? rc : lfd;
     }
     if (pi.kind == SSFL_VK_DEV_NULL || pi.kind == SSFL_VK_DEV_ZERO ||
-        pi.kind == SSFL_VK_DEV_URANDOM) {
+        pi.kind == SSFL_VK_DEV_URANDOM || pi.kind == SSFL_VK_DEV_FULL) {
         if (uflags & kLinuxO_DIRECTORY) return -ENOTDIR;
         ssfl_fd_meta m;
         ssfl_memset(&m, 0, sizeof(m));
@@ -574,8 +582,15 @@ int32_t ssfl_open_common(uint64_t upath, int32_t dirfd, uint64_t flags,
 
     uint32_t vflags = uflags & kVfsFlagMask;
     int32_t sky_fd = -1;
+    ssfl_stat st_before;
+    bool existed = (ssfl_stat_path_internal(upath, dirfd, true, &st_before) == 0);
     rc = ssfl_vfs->open(pi.rpath, vflags, &sky_fd);
     if (rc == 0) {
+        const char *bname = pi.vpath;
+        for (const char *q = pi.vpath; *q; q++) if (*q == '/') bname = q + 1;
+        ssfl_inotify_emit(pi.vpath, 0x20u, bname); /* IN_OPEN */
+        if ((uflags & kLinuxO_CREAT) && !existed)
+            ssfl_inotify_emit(pi.vpath, 0x100u, bname); /* IN_CREATE */
         ssfl_fd_meta m;
         ssfl_memset(&m, 0, sizeof(m));
         m.is_dir = 0; m.sky_fd = sky_fd; m.kind = SSFL_VK_REAL;
@@ -633,6 +648,11 @@ uint64_t ssfl_close_common(uint64_t fd_raw)
     }
     if (e->kind == SSFL_VK_PIPE)
         ssfl_pipe_ref_locked(e->pipe_id, e->pipe_end, -1);
+    else if (e->kind == SSFL_VK_MEMFD || e->kind == SSFL_VK_EVENTFD ||
+             e->kind == SSFL_VK_TIMERFD || e->kind == SSFL_VK_EPOLL ||
+             e->kind == SSFL_VK_SIGNALFD || e->kind == SSFL_VK_INOTIFY ||
+             e->kind == SSFL_VK_SOCKET || e->kind == SSFL_VK_MQ)
+        ssfl_extra_close(e->kind, e->obj_id);
     ssfl_memset(e, 0, sizeof(*e));
     ssfl_unlock(fl);
     if (close_sky) ssfl_vfs->close(sky_fd);
@@ -732,16 +752,16 @@ uint64_t ssfl_read_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count)
     int32_t lfd = (int32_t)fd_raw;
     if (lfd == 0) return 0; /* 虚拟标准输入：无输入源，返回 EOF */
     if (lfd < 3) return (uint64_t)(int64_t)-EBADF;
-    if (count == 0) return 0;
 
     ssfl_fd_meta m;
     int32_t rc = ssfl_fd_snapshot(lfd, &m);
     if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (count == 0) return 0;
     if (m.is_dir) return (uint64_t)(int64_t)-EISDIR;
 
     if (m.kind == SSFL_VK_PIPE) return ssfl_pipe_read_common(&m, ubuf, count);
     if (m.kind == SSFL_VK_DEV_NULL) return 0;
-    if (m.kind == SSFL_VK_DEV_ZERO) {
+    if (m.kind == SSFL_VK_DEV_ZERO || m.kind == SSFL_VK_DEV_FULL) {
         uint8_t zeros[256];
         ssfl_memset(zeros, 0, sizeof(zeros));
         uint64_t done = 0;
@@ -766,6 +786,13 @@ uint64_t ssfl_read_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count)
             done += chunk;
         }
         return done;
+    }
+    if (m.kind == SSFL_VK_MEMFD || m.kind == SSFL_VK_EVENTFD ||
+        m.kind == SSFL_VK_TIMERFD || m.kind == SSFL_VK_EPOLL ||
+        m.kind == SSFL_VK_SIGNALFD || m.kind == SSFL_VK_INOTIFY ||
+        m.kind == SSFL_VK_SOCKET || m.kind == SSFL_VK_MQ) {
+        uint64_t out = 0;
+        if (ssfl_extra_read(&m, ubuf, count, &out)) return out;
     }
     if (m.kind != SSFL_VK_REAL || m.sky_fd < 0) return (uint64_t)(int64_t)-EBADF;
 
@@ -815,6 +842,14 @@ uint64_t ssfl_write_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count)
         m.kind == SSFL_VK_DEV_URANDOM) {
         return count;
     }
+    if (m.kind == SSFL_VK_DEV_FULL) return (uint64_t)(int64_t)-ENOSPC;
+    if (m.kind == SSFL_VK_MEMFD || m.kind == SSFL_VK_EVENTFD ||
+        m.kind == SSFL_VK_TIMERFD || m.kind == SSFL_VK_EPOLL ||
+        m.kind == SSFL_VK_SIGNALFD || m.kind == SSFL_VK_INOTIFY ||
+        m.kind == SSFL_VK_SOCKET || m.kind == SSFL_VK_MQ) {
+        uint64_t out = 0;
+        if (ssfl_extra_write(&m, ubuf, count, &out)) return out;
+    }
     if (m.kind != SSFL_VK_REAL || m.sky_fd < 0) return (uint64_t)(int64_t)-EBADF;
 
     uint8_t kbuf[512];
@@ -831,6 +866,11 @@ uint64_t ssfl_write_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count)
         total += wrote;
         if (wrote < want) break;
     }
+    if (total > 0) {
+        const char *bname = m.vpath;
+        for (const char *q = m.vpath; *q; q++) if (*q == '/') bname = q + 1;
+        ssfl_inotify_emit(m.vpath, 0x2u, bname); /* IN_MODIFY */
+    }
     return total;
 }
 
@@ -843,7 +883,13 @@ uint64_t ssfl_pread_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count,
     int32_t rc = ssfl_fd_snapshot(lfd, &m);
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.is_dir) return (uint64_t)(int64_t)-EISDIR;
-    if (m.kind != SSFL_VK_REAL) return ssfl_read_common(fd_raw, ubuf, count);
+    if (m.kind == SSFL_VK_PIPE) return (uint64_t)(int64_t)-ESPIPE;
+    {
+        bool handled = false;
+        uint64_t out = ssfl_extra_read_pread(&m, ubuf, count, offset, &handled);
+        if (handled) return out;
+    }
+    if (m.kind != SSFL_VK_REAL) return (uint64_t)(int64_t)-ESPIPE;
     if (m.sky_fd < 0) return (uint64_t)(int64_t)-EBADF;
     uint64_t saved = 0;
     rc = ssfl_vfs->seek(m.sky_fd, 0, KMOD_VFS_SEEK_CUR, &saved);
@@ -865,7 +911,13 @@ uint64_t ssfl_pwrite_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count,
     int32_t rc = ssfl_fd_snapshot(lfd, &m);
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.is_dir) return (uint64_t)(int64_t)-EBADF;
-    if (m.kind != SSFL_VK_REAL) return ssfl_write_common(fd_raw, ubuf, count);
+    if (m.kind == SSFL_VK_PIPE) return (uint64_t)(int64_t)-ESPIPE;
+    {
+        bool handled = false;
+        uint64_t out = ssfl_extra_write_pwrite(&m, ubuf, count, offset, &handled);
+        if (handled) return out;
+    }
+    if (m.kind != SSFL_VK_REAL) return (uint64_t)(int64_t)-ESPIPE;
     if (m.sky_fd < 0) return (uint64_t)(int64_t)-EBADF;
     uint64_t saved = 0;
     rc = ssfl_vfs->seek(m.sky_fd, 0, KMOD_VFS_SEEK_CUR, &saved);
@@ -887,7 +939,12 @@ uint64_t ssfl_lseek_common(uint64_t fd_raw, int64_t offset, uint64_t whence)
     int32_t rc = ssfl_fd_snapshot(lfd, &m);
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.is_dir) return (uint64_t)(int64_t)-EINVAL;
-    if (m.kind != SSFL_VK_REAL) return 0;
+    if (m.kind == SSFL_VK_PIPE) return (uint64_t)(int64_t)-ESPIPE;
+    if (m.kind != SSFL_VK_REAL) {
+        uint64_t out = 0;
+        if (ssfl_extra_lseek(&m, offset, whence, &out)) return out;
+        return (uint64_t)(int64_t)-ESPIPE;
+    }
     if (m.sky_fd < 0) return (uint64_t)(int64_t)-EBADF;
     uint64_t cur = 0;
     rc = ssfl_vfs->seek(m.sky_fd, 0, KMOD_VFS_SEEK_CUR, &cur);
@@ -1216,7 +1273,12 @@ uint64_t ssfl_mkdir_common(uint64_t upath, int32_t dirfd, uint64_t mode)
     if (ssfl_streq(pi.vpath, "/mp") || ssfl_streq(pi.vpath, "/tmp"))
         return (uint64_t)(int64_t)-EEXIST;
     rc = ssfl_fs_dir_mk_rpath(pi.rpath);
-    if (rc == 0) return 0;
+    if (rc == 0) {
+        const char *bname = pi.vpath;
+        for (const char *q = pi.vpath; *q; q++) if (*q == '/') bname = q + 1;
+        ssfl_inotify_emit(pi.vpath, 0x100u, bname); /* IN_CREATE */
+        return 0;
+    }
     return (uint64_t)(int64_t)rc;
 }
 

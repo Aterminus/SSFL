@@ -63,7 +63,8 @@ uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
             return (uint64_t)(int64_t)-EBADF;
         int32_t rc = ssfl_fd_snapshot((int32_t)fd, &fm);
         if (rc < 0) return (uint64_t)(int64_t)rc;
-        if (fm.kind != SSFL_VK_REAL || fm.sky_fd < 0 || fm.is_dir)
+        if ((fm.kind != SSFL_VK_REAL || fm.sky_fd < 0 || fm.is_dir) &&
+            fm.kind != SSFL_VK_MEMFD)
             return (uint64_t)(int64_t)-EACCES;
     }
 
@@ -112,6 +113,25 @@ uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
     }
     if (!file_map) {
         ssfl_zero_user(ret, aligned_len);
+        return ret;
+    }
+    if (fm.kind == SSFL_VK_MEMFD) {
+        uint64_t done = 0;
+        while (done < aligned_len) {
+            uint64_t out = 0;
+            if (!ssfl_memfd_read(&fm, ret + done, aligned_len - done,
+                                 offset + done, true, &out)) {
+                ssfl_munmap_common(ret, aligned_len);
+                return (uint64_t)(int64_t)-EIO;
+            }
+            if ((int64_t)out < 0) {
+                ssfl_munmap_common(ret, aligned_len);
+                return out;
+            }
+            if (out == 0) break;
+            done += out;
+        }
+        if (done < aligned_len) ssfl_zero_user(ret + done, aligned_len - done);
         return ret;
     }
     uint8_t kbuf[4096];

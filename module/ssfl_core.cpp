@@ -161,6 +161,9 @@ ssfl_proc_state *ssfl_proc_find_locked(int32_t pid, bool create)
     free_slot->used = 1;
     free_slot->pid = pid;
     free_slot->umask = 022u;
+    free_slot->pgid = pid;
+    free_slot->sid = pid;
+    free_slot->dumpable = 1u;
     ssfl_strcpy_cap(free_slot->cwd, sizeof(free_slot->cwd), "/mp");
     free_slot->cwd_len = (uint32_t)ssfl_strlen(free_slot->cwd);
     return free_slot;
@@ -204,6 +207,8 @@ void ssfl_meta_from_entry(const ssfl_fd_entry *e, ssfl_fd_meta *m)
     m->dir_pos = e->dir_pos;
     m->pipe_id = e->pipe_id;
     m->pipe_end = e->pipe_end;
+    m->obj_id = e->obj_id;
+    m->mq_flags = e->mq_flags;
     m->kind = e->kind;
     m->vdir = e->vdir;
     ssfl_strcpy_cap(m->vpath, sizeof(m->vpath), e->path);
@@ -279,6 +284,8 @@ int32_t ssfl_alloc_fd_meta(const ssfl_fd_meta *m, uint32_t flags, int32_t *out_f
     e->dir_pos = 0;
     e->pipe_id = m->pipe_id;
     e->pipe_end = m->pipe_end;
+    e->obj_id = m->obj_id;
+    e->mq_flags = m->mq_flags;
     e->kind = m->kind;
     e->vdir = m->vdir;
     e->fd_cloexec = (flags & kLinuxO_CLOEXEC) ? 1u : 0u;

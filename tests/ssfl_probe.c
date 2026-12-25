@@ -118,6 +118,8 @@ static int starts_with(const char *a, const char *b)
     return 1;
 }
 
+#include "ssfl_probe_ext.h"
+
 /* 枚举目录：want 非空时检查是否出现指定名字；entries_out 返回总项数。 */
 static int dir_scan(const char *path, const char *want, int *entries_out)
 {
@@ -559,7 +561,7 @@ static int run(void)
     r = (long)ssfl_linux_call(SSFL_NR_prctl, 15, (uint64_t)"ssfl-probe",
                               0, 0, 0, 0);
     check("prctl_set_name", r == 0, r);
-    r = (long)ssfl_linux_call(SSFL_NR_set_robust_list, 0, 0, 0, 0, 0, 0);
+    r = (long)ssfl_linux_call(SSFL_NR_set_robust_list, 0, 24, 0, 0, 0, 0);
     check("set_robust_list", r == 0, r);
     r = (long)ssfl_linux_call(SSFL_NR_sched_yield, 0, 0, 0, 0, 0, 0);
     check("sched_yield", r == 0, r);
@@ -828,6 +830,8 @@ static int run(void)
         }
         check("mmap_file_read", ok, ff);
     }
+
+    probe_extended_tests();
 
     /* eco=1 下 fork 出的子进程继承行号，直接调用 Linux 低号 getpid/fork/
        wait4/exit；孙进程同样继承 eco=1。父进程也在 eco=1 下 wait4 回收。 */

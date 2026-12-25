@@ -273,12 +273,10 @@ uint64_t ssfl_kill_common(uint64_t pid, uint64_t sig)
 {
     int32_t me = ssfl_cur_pid();
     if (me < 0) return (uint64_t)(int64_t)-ESRCH;
-    if (pid == 0 || (int32_t)pid == me) {
-        if (sig == 0) return 0;
-        Schedule::Exit((int32_t)(128 + (sig & 0x7f)));
-        return 0;
-    }
-    return sig == 0 ? (uint64_t)(int64_t)-ESRCH : (uint64_t)(int64_t)-ESRCH;
+    int32_t target = (int32_t)pid;
+    if (pid == 0) target = -1; /* 进程组：兼容层只有一个进程组 */
+    int32_t rc = ssfl_signal_send_pid(target, (int32_t)sig, 0, 0);
+    return rc < 0 ? (uint64_t)(int64_t)rc : 0;
 }
 
 static uint64_t ssfl_fork_impl(void *frame, uint64_t new_stack)
@@ -311,9 +309,20 @@ static uint64_t ssfl_fork_impl(void *frame, uint64_t new_stack)
                 cp->pid = (int32_t)proc->id;
                 cp->used = 1;
                 for (int32_t i = 0; i < kMaxFd; i++) {
-                    if (cp->fds[i].used && cp->fds[i].kind == SSFL_VK_PIPE)
+                    if (!cp->fds[i].used) continue;
+                    if (cp->fds[i].kind == SSFL_VK_PIPE) {
                         ssfl_pipe_ref_locked(cp->fds[i].pipe_id,
                                              cp->fds[i].pipe_end, 1);
+                    } else if (cp->fds[i].kind == SSFL_VK_MEMFD ||
+                               cp->fds[i].kind == SSFL_VK_EVENTFD ||
+                               cp->fds[i].kind == SSFL_VK_TIMERFD ||
+                               cp->fds[i].kind == SSFL_VK_EPOLL ||
+                               cp->fds[i].kind == SSFL_VK_SIGNALFD ||
+                               cp->fds[i].kind == SSFL_VK_INOTIFY ||
+                               cp->fds[i].kind == SSFL_VK_SOCKET ||
+                               cp->fds[i].kind == SSFL_VK_MQ) {
+                        ssfl_extra_ref(cp->fds[i].kind, cp->fds[i].obj_id, 1);
+                    }
                 }
             }
         }
@@ -359,6 +368,15 @@ uint64_t ssfl_dir_mk_common(uint64_t upath, uint64_t mode)
 
 uint64_t ssfl_exit_common(uint64_t code)
 {
+    int32_t pid = ssfl_cur_pid();
+    for (int32_t fd = 3; fd < kMaxFd; fd++)
+        (void)ssfl_close_common((uint64_t)fd);
+    if (pid >= 0) {
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
+        if (p) ssfl_memset(p, 0, sizeof(*p));
+        ssfl_unlock(fl);
+    }
     Schedule::Exit((int32_t)(code & 0xffu));
     return 0;
 }

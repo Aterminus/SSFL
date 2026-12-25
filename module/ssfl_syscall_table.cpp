@@ -382,7 +382,7 @@ extern "C" uint64_t ssfl_eco_entry_461(uint64_t, uint64_t, uint64_t, uint64_t, u
 
 extern "C" const uint32_t g_ssfl_eco_count = 373u;
 
-extern "C" kmod_syscall_fn g_ssfl_eco_table[KMOD_ECO_SYSCALL_MAX] = {
+kmod_syscall_fn g_ssfl_eco_table[KMOD_ECO_SYSCALL_MAX] = {
     ssfl_eco_entry_0, /* 0 SSFL_NR_read */
     ssfl_eco_entry_1, /* 1 SSFL_NR_write */
     ssfl_eco_entry_2, /* 2 SSFL_NR_open */

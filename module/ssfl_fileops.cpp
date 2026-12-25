@@ -47,11 +47,18 @@ uint64_t ssfl_dup_common(uint64_t oldfd_raw, bool exact, int32_t target_fd)
     ne->dir_pos = oe->dir_pos;
     ne->pipe_id = oe->pipe_id;
     ne->pipe_end = oe->pipe_end;
+    ne->obj_id = oe->obj_id;
+    ne->mq_flags = oe->mq_flags;
     ne->kind = oe->kind;
     ne->vdir = oe->vdir;
     ssfl_memcpy(ne->path, oe->path, sizeof(ne->path));
     if (ne->kind == SSFL_VK_PIPE)
         ssfl_pipe_ref_locked(ne->pipe_id, ne->pipe_end, 1);
+    else if (ne->kind == SSFL_VK_MEMFD || ne->kind == SSFL_VK_EVENTFD ||
+             ne->kind == SSFL_VK_TIMERFD || ne->kind == SSFL_VK_EPOLL ||
+             ne->kind == SSFL_VK_SIGNALFD || ne->kind == SSFL_VK_INOTIFY ||
+             ne->kind == SSFL_VK_SOCKET || ne->kind == SSFL_VK_MQ)
+        ssfl_extra_ref(ne->kind, ne->obj_id, 1);
     ssfl_unlock(fl);
     return (uint64_t)newfd;
 }
@@ -91,8 +98,9 @@ uint64_t ssfl_fcntl_common(uint64_t fd_raw, uint64_t cmd, uint64_t arg)
         ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
         ssfl_fd_entry *e = ssfl_fd_locked(p, lfd);
         uint32_t fdflags = (e && e->fd_cloexec) ? 1u : 0u;
+        bool ok = e != nullptr;
         ssfl_unlock(fl);
-        return e ? (uint64_t)fdflags : (uint64_t)(int64_t)-EBADF;
+        return ok ? (uint64_t)fdflags : (uint64_t)(int64_t)-EBADF;
     }
     case 2u: /* F_SETFD */ {
         if (lfd >= 0 && lfd < 3) return 0;
@@ -279,15 +287,24 @@ uint64_t ssfl_openat2_common(uint64_t dirfd_raw, uint64_t upath_raw,
 
 uint64_t ssfl_unlink_common(uint64_t upath, int32_t dirfd, bool is_dir)
 {
-    char rp[kPathMax];
-    int32_t rc = ssfl_real_path_of(upath, dirfd, rp, sizeof(rp));
+    ssfl_path_info pi;
+    int32_t rc = ssfl_resolve_info(upath, dirfd, &pi);
     if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (pi.kind != SSFL_VK_REAL) return (uint64_t)(int64_t)-ENOENT;
+    char *rp = pi.rpath;
     uint32_t fst = ssfl_fs_fstype(rp);
     if (fst == KMOD_VFS_FST_FATFS)
         rc = is_dir ? fatfs_rmdir(rp) : fatfs_unlink(rp);
     else
         rc = is_dir ? ext4_rmdir(rp) : ext4_unlink(rp);
-    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+    rc = ssfl_norm_rc(rc);
+    if (rc == 0) {
+        const char *bname = pi.vpath;
+        for (const char *q = pi.vpath; *q; q++) if (*q == '/') bname = q + 1;
+        ssfl_inotify_emit(pi.vpath, 0x200u, bname);      /* IN_DELETE */
+        ssfl_inotify_emit(pi.vpath, 0x400u, nullptr);    /* IN_DELETE_SELF */
+    }
+    return (uint64_t)(int64_t)rc;
 }
 
 uint64_t ssfl_rename_common(uint64_t olddir_raw, uint64_t oldpath,
@@ -295,16 +312,27 @@ uint64_t ssfl_rename_common(uint64_t olddir_raw, uint64_t oldpath,
                                    uint64_t flags)
 {
     if (flags != 0) return (uint64_t)(int64_t)-EINVAL;
-    char op[kPathMax], np[kPathMax];
-    int32_t rc = ssfl_real_path_of(oldpath, (int32_t)olddir_raw, op, sizeof(op));
+    ssfl_path_info opi, npi;
+    int32_t rc = ssfl_resolve_info(oldpath, (int32_t)olddir_raw, &opi);
     if (rc < 0) return (uint64_t)(int64_t)rc;
-    rc = ssfl_real_path_of(newpath, (int32_t)newdir_raw, np, sizeof(np));
+    rc = ssfl_resolve_info(newpath, (int32_t)newdir_raw, &npi);
     if (rc < 0) return (uint64_t)(int64_t)rc;
-    uint32_t fst = ssfl_fs_fstype(op);
-    if (fst != ssfl_fs_fstype(np)) return (uint64_t)(int64_t)-EXDEV;
-    if (fst == KMOD_VFS_FST_FATFS) rc = fatfs_rename(op, np);
-    else rc = ext4_rename(op, np);
-    return (uint64_t)(int64_t)ssfl_norm_rc(rc);
+    if (opi.kind != SSFL_VK_REAL || npi.kind != SSFL_VK_REAL)
+        return (uint64_t)(int64_t)-ENOENT;
+    uint32_t fst = ssfl_fs_fstype(opi.rpath);
+    if (fst != ssfl_fs_fstype(npi.rpath)) return (uint64_t)(int64_t)-EXDEV;
+    if (fst == KMOD_VFS_FST_FATFS) rc = fatfs_rename(opi.rpath, npi.rpath);
+    else rc = ext4_rename(opi.rpath, npi.rpath);
+    rc = ssfl_norm_rc(rc);
+    if (rc == 0) {
+        const char *ob = opi.vpath;
+        for (const char *q = opi.vpath; *q; q++) if (*q == '/') ob = q + 1;
+        const char *nb = npi.vpath;
+        for (const char *q = npi.vpath; *q; q++) if (*q == '/') nb = q + 1;
+        ssfl_inotify_emit(opi.vpath, 0x40u, ob); /* IN_MOVED_FROM */
+        ssfl_inotify_emit(npi.vpath, 0x80u, nb); /* IN_MOVED_TO */
+    }
+    return (uint64_t)(int64_t)rc;
 }
 
 uint64_t ssfl_link_common(uint64_t oldpath, uint64_t newpath,
@@ -351,6 +379,11 @@ uint64_t ssfl_ftruncate_common(uint64_t fd_raw, int64_t len)
     int32_t rc = ssfl_fd_snapshot((int32_t)fd_raw, &m);
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.is_dir) return (uint64_t)(int64_t)-EISDIR;
+    {
+        bool handled = false;
+        uint64_t erc = 0;
+        if (ssfl_extra_truncate(&m, len, &handled, &erc) && handled) return erc;
+    }
     char rp[kPathMax];
     rc = ssfl_real_path_of_meta(&m, rp, sizeof(rp));
     if (rc < 0) return (uint64_t)(int64_t)rc;
