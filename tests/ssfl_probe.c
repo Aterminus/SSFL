@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Yo-yo-ooo
 // SPDX-License-Identifier: MIT
-/* SSFL 用户态自检探针：不依赖 libc，只用固定调试输出槽 24 与 SSFL Linux 入口。 */
+/* SSFL 用户态自检探针：不依赖 libc。入口先在 eco=0 验证 eco 控制槽并切到
+ * eco=1，之后所有日志和测试都走二维全局系统调用表的 Linux 行。 */
 #include <stdint.h>
 #include "../include/ssfl_linux.h"
 
@@ -30,9 +31,21 @@ static long slen(const char *s)
     return n;
 }
 
+static int g_eco1;
+
+static void probe_write(const char *s, long n)
+{
+    if (g_eco1) {
+        (void)ssfl_linux_call(SSFL_NR_write, 1u, (uint64_t)s, (uint64_t)n,
+                              0, 0, 0);
+    } else {
+        sky_syscall6(SKY_NR_DBGSOUT, (uint64_t)s, (uint64_t)n, 0, 0, 0, 0);
+    }
+}
+
 static void log_msg(const char *s)
 {
-    sky_syscall6(SKY_NR_DBGSOUT, (uint64_t)s, (uint64_t)slen(s), 0, 0, 0, 0);
+    probe_write(s, slen(s));
 }
 
 static void log_i64(const char *prefix, long v, const char *suffix)
@@ -49,7 +62,7 @@ static void log_i64(const char *prefix, long v, const char *suffix)
     while (dn > 0 && p < 122) b[p++] = d[--dn];
     while (*suffix && p < 126) b[p++] = *suffix++;
     b[p++] = '\n';
-    sky_syscall6(SKY_NR_DBGSOUT, (uint64_t)b, (uint64_t)p, 0, 0, 0, 0);
+    probe_write(b, p);
 }
 
 static void log_hex(const char *prefix, unsigned long v, const char *suffix)
@@ -68,7 +81,7 @@ static void log_hex(const char *prefix, unsigned long v, const char *suffix)
     }
     while (*suffix && p < 125) b[p++] = *suffix++;
     b[p++] = '\n';
-    sky_syscall6(SKY_NR_DBGSOUT, (uint64_t)b, (uint64_t)p, 0, 0, 0, 0);
+    probe_write(b, p);
 }
 
 static int g_pass, g_fail;
@@ -141,17 +154,17 @@ static int run(void)
     long r, r2;
     log_msg("[ssfl] probe start\n");
 
-    /* 1) 基础进程身份：网关低号与直连高号都要通 */
+    /* 1) 基础进程身份：同一 eco=1 表里的低号和高号都要通 */
     long pid = (long)ssfl_linux_call(SSFL_NR_getpid, 0, 0, 0, 0, 0, 0);
     long tid = (long)ssfl_linux_call(SSFL_NR_gettid, 0, 0, 0, 0, 0, 0);
-    long tid_direct = (long)ssfl_linux_direct(SSFL_NR_gettid, 0, 0, 0, 0, 0, 0);
-    check("getpid_gateway", pid > 0, pid);
-    check("gettid_direct_eq_gateway", tid > 0 && tid == tid_direct, tid);
+    long tid_twice = (long)ssfl_linux_direct(SSFL_NR_gettid, 0, 0, 0, 0, 0, 0);
+    check("getpid_eco1", pid > 0, pid);
+    check("gettid_eco1_repeatable", tid > 0 && tid == tid_twice, tid);
 
     /* 2) uname / 时间 / 随机数 */
     struct linux_uts uts;
     r = (long)ssfl_linux_call(SSFL_NR_uname, (uint64_t)&uts, 0, 0, 0, 0, 0);
-    check("uname_gateway", r == 0 && starts_with(uts.sysname, "Skyline") &&
+    check("uname_eco1", r == 0 && starts_with(uts.sysname, "Skyline") &&
           str_eq(uts.machine, "x86_64"), r);
 
     struct linux_ts ts;
@@ -199,7 +212,7 @@ static int run(void)
     if (b0 > 0 && b1 == b0 + 8192) *(volatile unsigned char *)(uint64_t)(b0 + 4095) = 0x33;
     check("brk_grow", b0 > 0 && b1 == b0 + 8192, b1);
 
-    /* 5) 文件：openat 直连 + read/lseek/fstat/close 网关 */
+    /* 5) 文件：openat/read/lseek/fstat/close 全走 eco=1 表 */
     long fd = (long)ssfl_linux_call(SSFL_NR_openat, (uint64_t)(int64_t)-100,
                                     (uint64_t)"/mp/README.md", 0, 0, 0, 0);
     check("openat_readme", fd >= 3, fd);
@@ -781,47 +794,36 @@ static int run(void)
         check("mmap_file_read", ok, ff);
     }
 
-    /* eco 编号路由：非法目标拒绝；切 eco=1 后低号 Linux 调用直接生效，
-       且 fork 子进程继承 eco=1。父进程保持 eco=0，用网关等待子进程。 */
-    {
-        long bad = sky_syscall6(SKY_NR_ECO, 1, 99, 0, 0, 0, 0);
-        long cur = sky_syscall6(SKY_NR_ECO, 0, 0, 0, 0, 0, 0);
-        long qok = sky_syscall6(SKY_NR_ECO, 2, 1, 0, 0, 0, 0);
-        check("eco_invalid_target_rejected", bad < 0 && cur == 0 && qok == 1,
-              bad);
-    }
+    /* eco=1 下 fork 出的子进程继承行号，直接调用 Linux 低号 getpid/fork/
+       wait4/exit；孙进程同样继承 eco=1。父进程也在 eco=1 下 wait4 回收。 */
     {
         long fp = (long)ssfl_linux_call(SSFL_NR_fork, 0, 0, 0, 0, 0, 0);
         if (fp == 0) {
             long code = 4;
-            long e0 = sky_syscall6(SKY_NR_ECO, 0, 0, 0, 0, 0, 0);
-            long es = sky_syscall6(SKY_NR_ECO, 1, 1, 0, 0, 0, 0);
-            if (e0 == 0 && es == 0) {
-                long pid = (long)ssfl_linux_direct(SSFL_NR_getpid, 0, 0, 0,
-                                                   0, 0, 0);
-                if (pid > 0) {
-                    code = 3;
-                    long g = (long)ssfl_linux_direct(SSFL_NR_fork, 0, 0, 0,
-                                                     0, 0, 0);
-                    if (g == 0) {
-                        long gpid = (long)ssfl_linux_direct(SSFL_NR_getpid,
-                                                            0, 0, 0, 0, 0, 0);
-                        ssfl_linux_direct(SSFL_NR_exit,
-                                          gpid > 0 ? 0u : 2u, 0, 0, 0, 0, 0);
-                        for (;;) __asm__ volatile("hlt");
-                    }
-                    if (g > 0) {
-                        int st = -1;
-                        long wr = (long)ssfl_linux_direct(
-                            SSFL_NR_wait4, (uint64_t)g, (uint64_t)&st,
-                            0, 0, 0, 0);
-                        code = (wr == g && st == 0) ? 0 : 5;
-                    } else {
-                        code = 6;
-                    }
+            long pid = (long)ssfl_linux_call(SSFL_NR_getpid, 0, 0, 0, 0, 0,
+                                             0);
+            if (pid > 0) {
+                code = 3;
+                long g = (long)ssfl_linux_call(SSFL_NR_fork, 0, 0, 0, 0, 0,
+                                               0);
+                if (g == 0) {
+                    long gpid = (long)ssfl_linux_call(SSFL_NR_getpid, 0, 0,
+                                                      0, 0, 0, 0);
+                    ssfl_linux_call(SSFL_NR_exit, gpid > 0 ? 0u : 2u,
+                                    0, 0, 0, 0, 0);
+                    for (;;) __asm__ volatile("hlt");
+                }
+                if (g > 0) {
+                    int st = -1;
+                    long wr = (long)ssfl_linux_call(SSFL_NR_wait4,
+                                                    (uint64_t)g,
+                                                    (uint64_t)&st, 0, 0, 0, 0);
+                    code = (wr == g && st == 0) ? 0 : 5;
+                } else {
+                    code = 6;
                 }
             }
-            ssfl_linux_direct(SSFL_NR_exit, (uint64_t)code, 0, 0, 0, 0, 0);
+            ssfl_linux_call(SSFL_NR_exit, (uint64_t)code, 0, 0, 0, 0, 0);
             for (;;) __asm__ volatile("hlt");
         }
         int st = -1;
@@ -840,10 +842,30 @@ static int run(void)
     return g_fail == 0 ? 0 : 1;
 }
 
+static void eco_preflight(void)
+{
+    long bad = sky_syscall6(SKY_NR_ECO, 1, 99, 0, 0, 0, 0);
+    long cur = sky_syscall6(SKY_NR_ECO, 0, 0, 0, 0, 0, 0);
+    long qok = sky_syscall6(SKY_NR_ECO, 2, 1, 0, 0, 0, 0);
+    check("eco_invalid_target_rejected", bad < 0 && cur == 0 && qok == 1,
+          bad);
+}
+
 __attribute__((force_align_arg_pointer, noreturn))
 void _start(void)
 {
+    eco_preflight();
+    long es = sky_syscall6(SKY_NR_ECO, 1, 1, 0, 0, 0, 0);
+    if (es != 0) {
+        check("eco1_table_activate", 0, es);
+        log_i64("[ssfl] PROBE_SUMMARY passed=", g_pass, "");
+        log_i64("[ssfl] PROBE_FAILED=", g_fail, "");
+        log_msg("[ssfl] PROBE_FAIL\n");
+        sky_syscall6(SKY_NR_EXIT, 1, 0, 0, 0, 0, 0);
+        for (;;) __asm__ volatile("hlt");
+    }
+    g_eco1 = 1;
     int rc = run();
-    sky_syscall6(SKY_NR_EXIT, (uint64_t)rc, 0, 0, 0, 0, 0);
+    ssfl_linux_call(SSFL_NR_exit, (uint64_t)rc, 0, 0, 0, 0, 0);
     for (;;) __asm__ volatile("hlt");
 }

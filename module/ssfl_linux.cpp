@@ -3,13 +3,13 @@
 /* ============================================================================
  * ssfl_linux.cpp —— SSFL 纯模块 Linux 系统调用兼容层
  * ----------------------------------------------------------------------------
- * 不改内核入口、固定槽表与治理机制，全部通过 kmod 动态槽与既有导出/契约完成：
- *   1) 直接把 Linux 号 128..461 中不与 DOSVM(210..214)、selftest(200) 冲突的
- *      239 个槽注册为动态 syscall，Linux 二进制按原号直连即可命中；
- *   2) 用动态槽 511 做网关：rax=511、rbx=Linux 号、参数仍按 Linux 寄存器
- *      rdi/rsi/rdx/r10/r8/r9 传，兜住 0..127 低号与 200、210..214 冲突号；
- *   3) 文件语义落到 kernel.vfs.v1 契约与 SkyExt4 导出（目录枚举/建目录），
- *      时间语义落到 kernel.time.v1 / kernel.rtc.v1，进程与内存落到内核既有导出。
+ * 不改内核入口、固定槽表与治理机制，全部通过 kmod 二维 eco 系统调用表完成：
+ *   1) 用 KmodEcoRegisterTable 把 373 个 Linux x86_64 调用号整行注册到
+ *      全局表第 1 行 g_eco_syscall_table[1][nr]，每个表项直接指向该号的
+ *      处理入口；空项返回 -ENOSYS，不再保留旧动态直连槽和 511 网关；
+ *   2) 进程切到 eco=1 后，内核入口按 [1][frame->rax] 查表调用；
+ *   3) 文件语义落到 kernel.vfs.v1 契约与 SkyExt4/SkyFAT 导出，时间语义
+ *      落到 kernel.time.v1 / kernel.rtc.v1，进程与内存落到内核既有导出。
  * ==========================================================================*/
 #include <kmod/kmod_module.h>
 #include <kmod/contracts/vfs.h>
@@ -32,9 +32,9 @@ extern "C" void kfree(void *);
 
 KMOD_IMPORT_FN(kprintf_, int, (const char *, ...), "kernel", "kprintf_",
                "kernel.log.v1");
-KMOD_IMPORT_FN(KmodEcoRegister, int32_t,
-               (uint32_t, const char *, kmod_syscall_fn),
-               "kernel", "KmodEcoRegister", KMOD_CONTRACT_KERNEL_ECO);
+KMOD_IMPORT_FN(KmodEcoRegisterTable, int32_t,
+               (uint32_t, const char *, const kmod_syscall_fn *, uint32_t),
+               "kernel", "KmodEcoRegisterTable", KMOD_CONTRACT_KERNEL_ECO);
 KMOD_IMPORT_SYNC(sync);
 KMOD_IMPORT_EX(ssfl_vfs, const kmod_vfs_ops_t *, "kernel.fs.vfs",
                KMOD_CONTRACT_VFS_V1, KMOD_CONTRACT_VFS_V1, 1u, 0u,
@@ -3099,328 +3099,3757 @@ static const uint32_t g_supported_count =
 
 } /* namespace */
 
-extern "C" uint64_t ssfl_gateway(uint64_t a0, uint64_t a1, uint64_t a2,
-                                  uint64_t a3, uint64_t a4, uint64_t a5,
-                                  void *frame)
-{
-    syscall_frame_t *f = (syscall_frame_t *)frame;
-    if (!f) return (uint64_t)(int64_t)-EINVAL;
-    return ssfl_dispatch(f->rbx, a0, a1, a2, a3, a4, a5, frame);
-}
-
-/* eco=1 分发入口：内核按 proc_t::eco 路由时直接把原始 syscall 帧传进来，
- * Linux 调用号就是 frame->rax（不再需要 511 网关里的 rbx 转存）。 */
-extern "C" uint64_t ssfl_eco_dispatch(uint64_t a0, uint64_t a1, uint64_t a2,
-                                       uint64_t a3, uint64_t a4, uint64_t a5,
-                                       void *frame)
-{
-    syscall_frame_t *f = (syscall_frame_t *)frame;
-    if (!f) return (uint64_t)(int64_t)-EINVAL;
-    return ssfl_dispatch(f->rax, a0, a1, a2, a3, a4, a5, frame);
-}
-
-extern "C" uint64_t ssfl_dispatch(uint64_t nr, uint64_t a0, uint64_t a1,
-                                  uint64_t a2, uint64_t a3, uint64_t a4,
-                                  uint64_t a5, void *frame)
+extern "C" uint64_t ssfl_eco_entry_0(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
 {
     if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
         return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_read_common(a0, a1, a2);
+}
 
-    switch (nr) {
-    case SSFL_NR_read:
-        return ssfl_read_common(a0, a1, a2);
-    case SSFL_NR_write:
-        return ssfl_write_common(a0, a1, a2);
-    case SSFL_NR_open:
-        return (uint64_t)(int64_t)ssfl_open_common(a0, kAT_FDCWD, a1, a2);
-    case SSFL_NR_openat:
-        return (uint64_t)(int64_t)ssfl_open_common(a1, (int32_t)a0, a2, a3);
-    case SSFL_NR_openat2:
-        return ssfl_openat2_common(a0, a1, a2, a3);
-    case SSFL_NR_creat:
-        return (uint64_t)(int64_t)ssfl_open_common(
-            a0, kAT_FDCWD, kLinuxO_WRONLY | kLinuxO_CREAT | kLinuxO_TRUNC, a1);
-    case SSFL_NR_close:
-        return ssfl_close_common(a0);
-    case SSFL_NR_stat:
-        return ssfl_stat_common(a0, kAT_FDCWD, a1, true);
-    case SSFL_NR_lstat:
-        return ssfl_stat_common(a0, kAT_FDCWD, a1, false);
-    case SSFL_NR_fstat:
-        return ssfl_fstat_common(a0, a1);
-    case SSFL_NR_newfstatat:
-        return ssfl_stat_common(a1, (int32_t)a0, a2,
-                                (((uint32_t)a3 & kAT_SYMLINK_NOFOLLOW) == 0));
-    case SSFL_NR_readlink:
-        return ssfl_readlink_common(a0, kAT_FDCWD, a1, a2);
-    case SSFL_NR_readlinkat:
-        return ssfl_readlink_common(a1, (int32_t)a0, a2, a3);
-    case SSFL_NR_statx:
-        return ssfl_statx_common(a0, a1, a2, a3, a4);
-    case SSFL_NR_access:
-        return ssfl_access_common(a0, kAT_FDCWD);
-    case SSFL_NR_faccessat:
-        return ssfl_access_common(a1, (int32_t)a0);
-    case SSFL_NR_lseek:
-        return ssfl_lseek_common(a0, (int64_t)a1, a2);
-    case SSFL_NR_pread64:
-        return ssfl_pread_common(a0, a1, a2, a3);
-    case SSFL_NR_pwrite64:
-        return ssfl_pwrite_common(a0, a1, a2, a3);
-    case SSFL_NR_readv:
-        return ssfl_readv_common(a0, a1, a2);
-    case SSFL_NR_writev:
-        return ssfl_writev_common(a0, a1, a2);
-    case SSFL_NR_dup:
-        return ssfl_dup_common(a0, false, 3);
-    case SSFL_NR_dup2:
-        return ssfl_dup2_common(a0, a1);
-    case SSFL_NR_dup3:
-        if (a0 == a1) return (uint64_t)(int64_t)-EINVAL;
-        return ssfl_dup2_common(a0, a1);
-    case SSFL_NR_fcntl:
-        return ssfl_fcntl_common(a0, a1, a2);
-    case SSFL_NR_ioctl:
-        return ssfl_ioctl_common(a0, a1, a2);
-    case SSFL_NR_fsync:
-    case SSFL_NR_fdatasync:
-    case SSFL_NR_sync:
-    case SSFL_NR_syncfs:
-    case SSFL_NR_flock:
-        return 0;
-    case SSFL_NR_umask:
-        return ssfl_umask_common(a0);
-    case SSFL_NR_getcwd:
-        return ssfl_getcwd_common(a0, a1);
-    case SSFL_NR_chdir:
-        return ssfl_chdir_common(a0);
-    case SSFL_NR_fchdir:
-        return ssfl_fchdir_common(a0);
-    case SSFL_NR_mkdir:
-        return ssfl_dir_mk_common(a0, a1);
-    case SSFL_NR_mkdirat:
-        return ssfl_mkdir_common(a1, (int32_t)a0, a2);
-    case SSFL_NR_getdents64:
-        return ssfl_getdent_common(a0, a1, a2);
-    case SSFL_NR_mmap:
-        return ssfl_mmap_common(a0, a1, a2, a3, a4, a5);
-    case SSFL_NR_mprotect:
-        return ssfl_mprotect_common(a0, a1, a2);
-    case SSFL_NR_munmap:
-        return ssfl_munmap_common(a0, a1);
-    case SSFL_NR_mremap:
-        return ssfl_mremap_common(a0, a1, a2, a3, a4);
-    case SSFL_NR_msync:
-    case SSFL_NR_madvise:
-    case SSFL_NR_mlock:
-    case SSFL_NR_munlock:
-    case SSFL_NR_mlockall:
-    case SSFL_NR_munlockall:
-        return 0;
-    case SSFL_NR_mincore:
-        return ssfl_mincore_common(a0, a1, a2);
-    case SSFL_NR_brk:
-        return ssfl_brk_common(a0);
-    case SSFL_NR_arch_prctl:
-        return ssfl_arch_prctl_common(a0, a1);
-    case SSFL_NR_getpid:
-        return (uint64_t)ssfl_cur_pid();
-    case SSFL_NR_gettid:
-        return Schedule::this_thread() ? Schedule::this_thread()->id : 0u;
-    case SSFL_NR_getppid: {
-        proc_t *p = Schedule::this_proc();
-        return (p && p->parent) ? p->parent->id : 0u;
-    }
-    case SSFL_NR_getuid:
-    case SSFL_NR_geteuid:
-    case SSFL_NR_getgid:
-    case SSFL_NR_getegid:
-    case SSFL_NR_setuid:
-    case SSFL_NR_setgid:
-    case SSFL_NR_setpgid:
-    case SSFL_NR_setreuid:
-    case SSFL_NR_setregid:
-    case SSFL_NR_setgroups:
-    case SSFL_NR_setresuid:
-    case SSFL_NR_setresgid:
-    case SSFL_NR_setfsuid:
-    case SSFL_NR_setfsgid:
-    case SSFL_NR_personality:
-    case SSFL_NR_setpriority:
-    case SSFL_NR_sched_setparam:
-    case SSFL_NR_sched_setscheduler:
-    case SSFL_NR_sched_setaffinity:
-    case SSFL_NR_setrlimit:
-        return 0;
-    case SSFL_NR_getresuid:
-        return ssfl_getresuid_common(a0, a1, a2);
-    case SSFL_NR_getresgid:
-        return ssfl_getresuid_common(a0, a1, a2);
-    case SSFL_NR_getgroups:
-        return ssfl_getgroups_common(a0, a1);
-    case SSFL_NR_getpgrp:
-    case SSFL_NR_getsid:
-    case SSFL_NR_getpgid:
-    case SSFL_NR_setsid:
-        return (uint64_t)ssfl_cur_pid();
-    case SSFL_NR_getpriority:
-        return 20u;
-    case SSFL_NR_sched_getscheduler:
-        return 0;
-    case SSFL_NR_sched_get_priority_max:
-        return (a0 == 0u) ? 0u : 99u;
-    case SSFL_NR_sched_get_priority_min:
-        return (a0 == 0u) ? 0u : 1u;
-    case SSFL_NR_sched_rr_get_interval:
-        return ssfl_sched_rr_interval_common(a0, a1);
-    case SSFL_NR_sched_getparam:
-        return ssfl_sched_getparam_common(a0, a1);
-    case SSFL_NR_sched_getaffinity:
-        return ssfl_sched_getaffinity_common(a0, a1, a2);
-    case SSFL_NR_sched_yield:
-        Schedule::Yield();
-        return 0;
-    case SSFL_NR_fork:
-    case SSFL_NR_vfork:
-        return ssfl_fork_common(frame);
-
-    case SSFL_NR_exit:
-        return ssfl_exit_common(a0);
-    case SSFL_NR_exit_group:
-        return ssfl_exit_common(a0);
-    case SSFL_NR_wait4:
-        return ssfl_wait4_common(a0, a1, a2, a3);
-    case SSFL_NR_kill:
-        return ssfl_kill_common(a0, a1);
-    case SSFL_NR_tgkill:
-        if (a1 == 0 || (int32_t)a1 == ssfl_cur_pid())
-            return ssfl_kill_common(a1, a2);
-        return (uint64_t)(int64_t)-ESRCH;
-    case SSFL_NR_tkill:
-        return ssfl_kill_common(a0, a1);
-    case SSFL_NR_uname:
-        return ssfl_uname_common(a0);
-    case SSFL_NR_sysinfo:
-        return ssfl_sysinfo_common(a0);
-    case SSFL_NR_times:
-        return ssfl_times_common(a0);
-    case SSFL_NR_getrusage:
-        return ssfl_getrusage_common(a0, a1);
-    case SSFL_NR_getrlimit:
-        return ssfl_getrlimit_common(a0, a1);
-    case SSFL_NR_prlimit64:
-        return ssfl_prlimit64_common(a0, a1, a2, a3);
-    case SSFL_NR_gettimeofday:
-        return ssfl_gettimeofday_common(a0, a1);
-    case SSFL_NR_clock_gettime:
-        return ssfl_clock_gettime_common(a0, a1);
-    case SSFL_NR_clock_getres:
-        return ssfl_clock_getres_common(a0, a1);
-    case SSFL_NR_nanosleep:
-        return ssfl_nanosleep_common(a0, a1);
-    case SSFL_NR_clock_nanosleep:
-        return ssfl_nanosleep_common(a2, a3);
-    case SSFL_NR_pause:
-        Schedule::Yield();
-        return 0;
-    case SSFL_NR_alarm:
-        return 0;
-    case SSFL_NR_getitimer:
-        return ssfl_setitimer_zero_common(a0, a1);
-    case SSFL_NR_setitimer:
+extern "C" uint64_t ssfl_eco_entry_1(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
         return (uint64_t)(int64_t)-ENOSYS;
-    case SSFL_NR_prctl:
-        return ssfl_prctl_common(a0, a1, a2, a3, a4);
-    case SSFL_NR_futex:
-        return ssfl_futex_common(a0, a1, a2, a3, a4, a5);
-    case SSFL_NR_set_tid_address:
-        return Schedule::this_thread() ? Schedule::this_thread()->id : 0u;
-    case SSFL_NR_set_robust_list:
-        return 0;
-    case SSFL_NR_getcpu: {
-        uint32_t cpu = 0;
-        thread_t *t = Schedule::this_thread();
-        if (t) cpu = t->cpu_num;
-        if (a0 && !ssfl_copy_to_user(a0, &cpu, sizeof(cpu)))
-            return (uint64_t)(int64_t)-EFAULT;
-        if (a1) {
-            uint32_t node = 0;
-            if (!ssfl_copy_to_user(a1, &node, sizeof(node)))
-                return (uint64_t)(int64_t)-EFAULT;
+    return ssfl_write_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_2(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)ssfl_open_common(a0, kAT_FDCWD, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_3(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_close_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_4(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_stat_common(a0, kAT_FDCWD, a1, true);
+}
+
+extern "C" uint64_t ssfl_eco_entry_5(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_fstat_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_6(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_stat_common(a0, kAT_FDCWD, a1, false);
+}
+
+extern "C" uint64_t ssfl_eco_entry_7(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_8(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_lseek_common(a0, (int64_t)a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_9(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_mmap_common(a0, a1, a2, a3, a4, a5);
+}
+
+extern "C" uint64_t ssfl_eco_entry_10(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_mprotect_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_11(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_munmap_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_12(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_brk_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_13(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_14(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_15(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_16(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_ioctl_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_17(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_pread_common(a0, a1, a2, a3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_18(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_pwrite_common(a0, a1, a2, a3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_19(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_readv_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_20(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_writev_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_21(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_access_common(a0, kAT_FDCWD);
+}
+
+extern "C" uint64_t ssfl_eco_entry_22(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_pipe_sys_common(a0, 0, false);
+}
+
+extern "C" uint64_t ssfl_eco_entry_23(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_24(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    Schedule::Yield();
+            return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_25(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_mremap_common(a0, a1, a2, a3, a4);
+}
+
+extern "C" uint64_t ssfl_eco_entry_26(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_27(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_mincore_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_28(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_29(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_30(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_31(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_32(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_dup_common(a0, false, 3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_33(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_dup2_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_34(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    Schedule::Yield();
+            return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_35(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_nanosleep_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_36(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_setitimer_zero_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_37(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_38(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_39(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)ssfl_cur_pid();
+}
+
+extern "C" uint64_t ssfl_eco_entry_40(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_41(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_42(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_43(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_44(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_45(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_46(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_47(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_48(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_49(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_50(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_51(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_52(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_53(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_54(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_55(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_56(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_clone_common(a0, a1, a2, a3, a4, frame);
+}
+
+extern "C" uint64_t ssfl_eco_entry_57(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_fork_common(frame);
+}
+
+extern "C" uint64_t ssfl_eco_entry_58(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_fork_common(frame);
+}
+
+extern "C" uint64_t ssfl_eco_entry_59(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_execve_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_60(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_exit_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_61(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_wait4_common(a0, a1, a2, a3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_62(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_kill_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_63(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_uname_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_64(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_65(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_66(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_67(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_68(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_69(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_70(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_71(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_72(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_fcntl_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_73(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_74(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_75(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_76(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_truncate_common(a0, kAT_FDCWD, (int64_t)a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_77(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_ftruncate_common(a0, (int64_t)a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_78(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_79(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_getcwd_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_80(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_chdir_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_81(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_fchdir_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_82(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_rename_common(kAT_FDCWD, a0, kAT_FDCWD, a1, 0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_83(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_dir_mk_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_84(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_unlink_common(a0, kAT_FDCWD, true);
+}
+
+extern "C" uint64_t ssfl_eco_entry_85(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)ssfl_open_common(
+                a0, kAT_FDCWD, kLinuxO_WRONLY | kLinuxO_CREAT | kLinuxO_TRUNC, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_86(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_link_common(a0, a1, kAT_FDCWD, false, 0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_87(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_unlink_common(a0, kAT_FDCWD, false);
+}
+
+extern "C" uint64_t ssfl_eco_entry_88(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_link_common(0, a1, kAT_FDCWD, true, a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_89(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_readlink_common(a0, kAT_FDCWD, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_90(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_chmod_common(a0, kAT_FDCWD, a1, 0, false);
+}
+
+extern "C" uint64_t ssfl_eco_entry_91(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_chmod_common(0, kAT_FDCWD, a1, a0, true);
+}
+
+extern "C" uint64_t ssfl_eco_entry_92(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_chown_common(a0, kAT_FDCWD, a1, a2, 0, false);
+}
+
+extern "C" uint64_t ssfl_eco_entry_93(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_chown_common(0, kAT_FDCWD, a1, a2, a0, true);
+}
+
+extern "C" uint64_t ssfl_eco_entry_94(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_chown_common(a0, kAT_FDCWD, a1, a2, 0, false);
+}
+
+extern "C" uint64_t ssfl_eco_entry_95(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_umask_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_96(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_gettimeofday_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_97(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_getrlimit_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_98(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_getrusage_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_99(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_sysinfo_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_100(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_times_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_101(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_102(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_103(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_104(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_105(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_106(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_107(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_108(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_109(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_110(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    {
+            proc_t *p = Schedule::this_proc();
+            return (p && p->parent) ? p->parent->id : 0u;
         }
-        return 0;
-    }
-    case SSFL_NR_getrandom:
-        return ssfl_getrandom_common(a0, a1, a2);
-    case SSFL_NR_rt_sigaction:
-    case SSFL_NR_rt_sigprocmask:
-        return 0;
-    case SSFL_NR_rt_sigpending:
-        return ssfl_sigpending_common(a0, a1);
-    case SSFL_NR_sigaltstack:
-        return ssfl_sigaltstack_common(a0, a1);
-    case SSFL_NR_chmod:
-        return ssfl_chmod_common(a0, kAT_FDCWD, a1, 0, false);
-    case SSFL_NR_fchmod:
-        return ssfl_chmod_common(0, kAT_FDCWD, a1, a0, true);
-    case SSFL_NR_chown:
-    case SSFL_NR_lchown:
-        return ssfl_chown_common(a0, kAT_FDCWD, a1, a2, 0, false);
-    case SSFL_NR_fchown:
-        return ssfl_chown_common(0, kAT_FDCWD, a1, a2, a0, true);
-    case SSFL_NR_utime:
-        return ssfl_utimens_common(a0, kAT_FDCWD, a1);
-    case SSFL_NR_utimes:
-        return ssfl_utimens_common(a0, kAT_FDCWD, a1);
-    case SSFL_NR_futimesat:
-        return ssfl_utimens_common(a1, (int32_t)a0, a2);
-    case SSFL_NR_utimensat:
-        return ssfl_utimens_common(a1, (int32_t)a0, a2);
-    case SSFL_NR_fadvise64:
-    case SSFL_NR_readahead:
-    case SSFL_NR_fallocate:
-        return 0;
-    case SSFL_NR_pipe:
-        return ssfl_pipe_sys_common(a0, 0, false);
-    case SSFL_NR_pipe2:
-        return ssfl_pipe_sys_common(a0, a1, true);
-    case SSFL_NR_execve:
-        return ssfl_execve_common(a0, a1, a2);
-    case SSFL_NR_clone:
-        return ssfl_clone_common(a0, a1, a2, a3, a4, frame);
-    case SSFL_NR_rename:
-        return ssfl_rename_common(kAT_FDCWD, a0, kAT_FDCWD, a1, 0);
-    case SSFL_NR_renameat:
-        return ssfl_rename_common(a0, a1, a2, a3, 0);
-    case SSFL_NR_unlink:
-        return ssfl_unlink_common(a0, kAT_FDCWD, false);
-    case SSFL_NR_unlinkat:
-        return ssfl_unlink_common(a1, (int32_t)a0,
-                                  ((uint32_t)a2 & 0x200u) != 0); /* AT_REMOVEDIR */
-    case SSFL_NR_rmdir:
-        return ssfl_unlink_common(a0, kAT_FDCWD, true);
-    case SSFL_NR_link:
-        return ssfl_link_common(a0, a1, kAT_FDCWD, false, 0);
-    case SSFL_NR_linkat:
-        return ssfl_link_common(a1, a2, (int32_t)a3, false, 0);
-    case SSFL_NR_symlink:
-        return ssfl_link_common(0, a1, kAT_FDCWD, true, a0);
-    case SSFL_NR_symlinkat:
-        return ssfl_link_common(0, a2, (int32_t)a1, true, a0);
-    case SSFL_NR_truncate:
-        return ssfl_truncate_common(a0, kAT_FDCWD, (int64_t)a1);
-    case SSFL_NR_ftruncate:
-        return ssfl_ftruncate_common(a0, (int64_t)a1);
-    case SSFL_NR_renameat2:
-        return ssfl_rename_common(a0, a1, a2, a3, a4);
-    case SSFL_NR_epoll_create:
-    case SSFL_NR_socket:
-    case SSFL_NR_clone3:
-    case SSFL_NR_mbind:
-    case SSFL_NR_io_uring_setup:
-    default:
+}
+
+extern "C" uint64_t ssfl_eco_entry_111(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
         return (uint64_t)(int64_t)-ENOSYS;
-    }
+    return (uint64_t)ssfl_cur_pid();
+}
+
+extern "C" uint64_t ssfl_eco_entry_112(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)ssfl_cur_pid();
+}
+
+extern "C" uint64_t ssfl_eco_entry_113(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_114(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_115(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_getgroups_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_116(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_117(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_118(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_getresuid_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_119(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_120(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_getresuid_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_121(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)ssfl_cur_pid();
+}
+
+extern "C" uint64_t ssfl_eco_entry_122(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_123(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_124(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)ssfl_cur_pid();
+}
+
+extern "C" uint64_t ssfl_eco_entry_125(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_126(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_127(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_sigpending_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_128(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_129(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_130(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_131(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_sigaltstack_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_132(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_utimens_common(a0, kAT_FDCWD, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_133(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_134(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_135(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_136(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_137(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_138(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_139(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_140(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 20u;
+}
+
+extern "C" uint64_t ssfl_eco_entry_141(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_142(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_143(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_sched_getparam_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_144(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_145(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_146(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (a0 == 0u) ? 0u : 99u;
+}
+
+extern "C" uint64_t ssfl_eco_entry_147(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (a0 == 0u) ? 0u : 1u;
+}
+
+extern "C" uint64_t ssfl_eco_entry_148(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_sched_rr_interval_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_149(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_150(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_151(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_152(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_153(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_154(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_155(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_156(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_157(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_prctl_common(a0, a1, a2, a3, a4);
+}
+
+extern "C" uint64_t ssfl_eco_entry_158(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_arch_prctl_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_159(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_160(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_161(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_162(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_163(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_164(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_165(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_166(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_167(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_168(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_169(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_170(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_171(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_172(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_173(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_174(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_175(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_176(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_177(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_178(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_179(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_180(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_181(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_182(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_183(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_184(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_185(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_186(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return Schedule::this_thread() ? Schedule::this_thread()->id : 0u;
+}
+
+extern "C" uint64_t ssfl_eco_entry_187(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_188(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_189(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_190(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_191(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_192(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_193(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_194(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_195(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_196(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_197(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_198(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_199(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_200(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_kill_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_201(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_202(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_futex_common(a0, a1, a2, a3, a4, a5);
+}
+
+extern "C" uint64_t ssfl_eco_entry_203(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_204(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_sched_getaffinity_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_205(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_206(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_207(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_208(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_209(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_210(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_211(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_212(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_213(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_214(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_215(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_216(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_217(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_getdent_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_218(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return Schedule::this_thread() ? Schedule::this_thread()->id : 0u;
+}
+
+extern "C" uint64_t ssfl_eco_entry_219(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_220(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_221(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_222(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_223(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_224(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_225(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_226(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_227(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_228(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_clock_gettime_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_229(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_clock_getres_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_230(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_nanosleep_common(a2, a3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_231(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_exit_common(a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_232(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_233(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_234(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    if (a1 == 0 || (int32_t)a1 == ssfl_cur_pid())
+                return ssfl_kill_common(a1, a2);
+            return (uint64_t)(int64_t)-ESRCH;
+}
+
+extern "C" uint64_t ssfl_eco_entry_235(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_utimens_common(a0, kAT_FDCWD, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_236(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_237(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_238(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_239(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_240(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_241(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_242(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_243(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_244(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_245(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_246(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_247(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_248(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_249(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_250(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_251(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_252(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_253(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_254(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_255(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_256(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_257(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)ssfl_open_common(a1, (int32_t)a0, a2, a3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_258(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_mkdir_common(a1, (int32_t)a0, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_259(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_260(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_261(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_utimens_common(a1, (int32_t)a0, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_262(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_stat_common(a1, (int32_t)a0, a2,
+                                    (((uint32_t)a3 & kAT_SYMLINK_NOFOLLOW) == 0));
+}
+
+extern "C" uint64_t ssfl_eco_entry_263(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_unlink_common(a1, (int32_t)a0,
+                                      ((uint32_t)a2 & 0x200u) != 0); /* AT_REMOVEDIR */
+}
+
+extern "C" uint64_t ssfl_eco_entry_264(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_rename_common(a0, a1, a2, a3, 0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_265(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_link_common(a1, a2, (int32_t)a3, false, 0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_266(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_link_common(0, a2, (int32_t)a1, true, a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_267(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_readlink_common(a1, (int32_t)a0, a2, a3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_268(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_269(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_access_common(a1, (int32_t)a0);
+}
+
+extern "C" uint64_t ssfl_eco_entry_270(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_271(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_272(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_273(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_274(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_275(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_276(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_277(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_278(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_279(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_280(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_utimens_common(a1, (int32_t)a0, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_281(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_282(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_283(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_284(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_285(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_286(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_287(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_288(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_289(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_290(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_291(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_292(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    if (a0 == a1) return (uint64_t)(int64_t)-EINVAL;
+            return ssfl_dup2_common(a0, a1);
+}
+
+extern "C" uint64_t ssfl_eco_entry_293(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_pipe_sys_common(a0, a1, true);
+}
+
+extern "C" uint64_t ssfl_eco_entry_294(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_295(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_296(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_297(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_298(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_299(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_300(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_301(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_302(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_prlimit64_common(a0, a1, a2, a3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_303(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_304(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_305(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_306(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return 0;
+}
+
+extern "C" uint64_t ssfl_eco_entry_307(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_308(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_309(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    {
+            uint32_t cpu = 0;
+            thread_t *t = Schedule::this_thread();
+            if (t) cpu = t->cpu_num;
+            if (a0 && !ssfl_copy_to_user(a0, &cpu, sizeof(cpu)))
+                return (uint64_t)(int64_t)-EFAULT;
+            if (a1) {
+                uint32_t node = 0;
+                if (!ssfl_copy_to_user(a1, &node, sizeof(node)))
+                    return (uint64_t)(int64_t)-EFAULT;
+            }
+            return 0;
+        }
+}
+
+extern "C" uint64_t ssfl_eco_entry_310(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_311(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_312(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_313(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_314(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_315(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_316(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_rename_common(a0, a1, a2, a3, a4);
+}
+
+extern "C" uint64_t ssfl_eco_entry_317(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_318(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_getrandom_common(a0, a1, a2);
+}
+
+extern "C" uint64_t ssfl_eco_entry_319(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_320(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_321(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_322(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_323(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_324(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_325(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_326(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_327(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_328(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_329(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_330(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_331(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_332(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_statx_common(a0, a1, a2, a3, a4);
+}
+
+extern "C" uint64_t ssfl_eco_entry_333(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_334(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_424(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_425(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_426(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_427(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_428(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_429(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_430(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_431(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_432(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_433(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_434(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_435(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_436(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_437(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return ssfl_openat2_common(a0, a1, a2, a3);
+}
+
+extern "C" uint64_t ssfl_eco_entry_438(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_439(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_440(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_441(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_442(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_443(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_444(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_445(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_446(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_447(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_448(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_449(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_450(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_451(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_452(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_453(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_454(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_455(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_456(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_457(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_458(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_459(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_460(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
+}
+
+extern "C" uint64_t ssfl_eco_entry_461(uint64_t a0, uint64_t a1,
+                                                  uint64_t a2, uint64_t a3,
+                                                  uint64_t a4, uint64_t a5,
+                                                  void *frame)
+{
+    if (!g_ready || !ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync)
+        return (uint64_t)(int64_t)-ENOSYS;
+    return (uint64_t)(int64_t)-ENOSYS;
 }
 
 namespace {
@@ -3428,16 +6857,18 @@ static int32_t ssfl_mod_init(void)
 {
     if (!ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync) return KMOD_ERR_UNRESOLVED;
     g_ready = true;
-    int32_t erc = KmodEcoRegister(KMOD_ECO_LINUX, "kernel.ssfl.linux",
-                                  ssfl_eco_dispatch);
+    int32_t erc = KmodEcoRegisterTable(KMOD_ECO_LINUX, "kernel.ssfl.linux",
+                                       g_ssfl_eco_table,
+                                       KMOD_ECO_SYSCALL_MAX);
     if (erc != KMOD_OK) {
         g_ready = false;
-        kprintf_("[ssfl] eco=1 register failed rc=%d\n", (int)erc);
+        kprintf_("[ssfl] eco[1] table register failed rc=%d\n", (int)erc);
         return erc;
     }
-    kprintf_("[ssfl] kernel.ssfl.linux ready: direct_slots=%u gateway=511 "
-             "eco=1 implemented=%u\n",
-             (unsigned)g_ssfl_direct_count, (unsigned)g_supported_count);
+    kprintf_("[ssfl] kernel.ssfl.linux ready: eco=1 table=%u entries=%u "
+             "implemented=%u\n",
+             (unsigned)KMOD_ECO_SYSCALL_MAX, (unsigned)g_ssfl_eco_count,
+             (unsigned)g_supported_count);
     return KMOD_OK;
 }
 
@@ -3448,7 +6879,6 @@ static void ssfl_mod_exit(void)
 }
 } /* namespace */
 
-KMOD_EXPORT_SYSCALL(511u, ssfl_gateway);
 KMOD_EXPORT_NAMESPACE("ssfl.linux", ssfl_ns);
 
 KMOD_MANIFEST_FULL("kernel.ssfl.linux", "1.0.0", KMOD_TIER_IMPL,

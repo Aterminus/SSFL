@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: MIT
 /* SSFL Linux 系统调用用户侧头文件。
  *
- * 提供两种入口：
+ * 提供两个入口：
  *   ssfl_linux_direct(nr, a0..a5)  按 Linux x86_64 寄存器约定直接 syscall；
- *   ssfl_linux_call(nr, a0..a5)    自动选择直连或 511 网关；
- *   ssfl_linux_gateway(nr, a0..a5) 强制走 511 网关（rax=511, rbx=nr）。
+ *   ssfl_linux_call(nr, a0..a5)    同一个直接调用的别名。
  *
- * 直连仅对动态槽 128..510 且不与 DOSVM(210..214)、selftest(200) 冲突的
- * Linux 号有效；其余低号与冲突号由网关转发，内核入口机制保持原样。 */
+ * 调用前进程必须已经切到 eco=1。内核按二维全局表
+ * g_eco_syscall_table[eco][nr] 查表，eco=1 这一行由 SSFL 模块用
+ * KmodEcoRegisterTable 整行注册；不再有动态直连槽或 511 网关。 */
 #ifndef _SSFL_LINUX_H_
 #define _SSFL_LINUX_H_
 
@@ -405,40 +405,20 @@ static inline uint64_t ssfl_linux_direct(uint64_t nr, uint64_t a0,
     return rax;
 }
 
-static inline uint64_t ssfl_linux_gateway(uint64_t nr, uint64_t a0,
-                                         uint64_t a1, uint64_t a2,
-                                         uint64_t a3, uint64_t a4,
-                                         uint64_t a5)
-{
-    register uint64_t r10 __asm__("r10") = a3;
-    register uint64_t r8  __asm__("r8")  = a4;
-    register uint64_t r9  __asm__("r9")  = a5;
-    register uint64_t rbx __asm__("rbx") = nr;
-    register uint64_t rax __asm__("rax") = 511u;
-    __asm__ volatile("syscall"
-        : "+a"(rax)
-        : "b"(rbx), "D"(a0), "S"(a1), "d"(a2), "r"(r10), "r"(r8), "r"(r9)
-        : "rcx", "r11", "memory");
-    return rax;
-}
-
-/* 推荐入口：高号直连；低号、200、210..214、511 走网关。 */
+/* 推荐入口：eco=1 下直接按 Linux 调用号发 syscall，表项由内核按 rax 选择。 */
 static inline uint64_t ssfl_linux_call(uint64_t nr, uint64_t a0,
                                       uint64_t a1, uint64_t a2,
                                       uint64_t a3, uint64_t a4,
                                       uint64_t a5)
 {
-    if (nr >= 128u && nr <= 510u && nr != 200u &&
-        !(nr >= 210u && nr <= 214u))
-        return ssfl_linux_direct(nr, a0, a1, a2, a3, a4, a5);
-    return ssfl_linux_gateway(nr, a0, a1, a2, a3, a4, a5);
+    return ssfl_linux_direct(nr, a0, a1, a2, a3, a4, a5);
 }
 
-/* 进程描述符 eco 编号：
- *   0 = Skyline 原生系统调用表；1 = Linux 兼容索引（本模块注册）。
+/* 进程描述符 eco 编号是二维全局系统调用表的行号：
+ *   0 = Skyline 原生行；1 = Linux 兼容行（本模块整行注册）。
  * 切换入口是 Skyline 固定保留槽 33（SYSCALL_ECO）：
  *   a0=0 GET，a0=1 SET(a1=eco)，a0=2 QUERY(a1=eco)。
- * 注意：切到 eco=1 后 rax 按 Linux 调用号解释，不能再调用 33（那是 dup2）。 */
+ * 注意：切到 eco=1 后 rax 按 Linux 调用号查第 1 行，不能再调用 33（那是 dup2）。 */
 #define SSFL_ECO_NATIVE 0u
 #define SSFL_ECO_LINUX  1u
 #define SSFL_SKY_NR_ECO 33u
