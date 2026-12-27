@@ -5,7 +5,7 @@
 
 SS_BUILD_DIR ?= $(abspath ..)
 KERNEL_DIR := $(SS_BUILD_DIR)/kernel
-include $(SS_BUILD_DIR)/gdef.mk
+BUILD_ARCH ?= x86_64
 
 KARCH ?= $(BUILD_ARCH)
 KCXX ?= g++

@@ -421,12 +421,18 @@ uint64_t ssfl_sched_rr_interval_common(uint64_t pid, uint64_t ts_ptr)
 uint64_t ssfl_getresuid_common(uint64_t ruid_ptr, uint64_t euid_ptr,
                                       uint64_t suid_ptr)
 {
-    uint32_t z = 0;
-    if (ruid_ptr && !ssfl_copy_to_user(ruid_ptr, &z, sizeof(z)))
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    ssfl_cred_sync_from_kernel(p);
+    uint32_t ru = p ? p->uid : 0, eu = p ? p->euid : 0, su = p ? p->suid : 0;
+    ssfl_unlock(fl);
+    if (ruid_ptr && !ssfl_copy_to_user(ruid_ptr, &ru, 4u))
         return (uint64_t)(int64_t)-EFAULT;
-    if (euid_ptr && !ssfl_copy_to_user(euid_ptr, &z, sizeof(z)))
+    if (euid_ptr && !ssfl_copy_to_user(euid_ptr, &eu, 4u))
         return (uint64_t)(int64_t)-EFAULT;
-    if (suid_ptr && !ssfl_copy_to_user(suid_ptr, &z, sizeof(z)))
+    if (suid_ptr && !ssfl_copy_to_user(suid_ptr, &su, 4u))
         return (uint64_t)(int64_t)-EFAULT;
     return 0;
 }
@@ -479,9 +485,7 @@ uint64_t ssfl_setitimer_zero_common(uint64_t which, uint64_t curr_ptr)
 
 uint64_t ssfl_getgroups_common(uint64_t size, uint64_t list_ptr)
 {
-    (void)list_ptr;
-    if (size > 0) return 0;
-    return 0;
+    return ssfl_getgroups_common2(size, list_ptr);
 }
 
 uint64_t ssfl_sigpending_common(uint64_t set_ptr, uint64_t sigsetsize)

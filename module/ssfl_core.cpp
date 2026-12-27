@@ -19,6 +19,11 @@ KMOD_IMPORT_EX(ssfl_time_i, const kmod_time_ops_t *, "kernel.time.pit",
 KMOD_IMPORT_EX(ssfl_rtc_i, const kmod_rtc_ops_t *, "kernel.time.rtc",
                KMOD_CONTRACT_RTC_V1, KMOD_CONTRACT_RTC_V1, 1u, 0u,
                (uint32_t)sizeof(kmod_rtc_ops_t));
+/* 内核凭据桥接：可选导入，内核侧尚未导出时槽保持 NULL，兼容层退回本地 root。 */
+KMOD_IMPORT_OPTIONAL(KmodCredGetCurrent, ssfl_cred_get_fn,
+                     "kernel", "KmodCredGetCurrent", SSFL_KMOD_CONTRACT_CRED);
+KMOD_IMPORT_OPTIONAL(KmodCredSetCurrent, ssfl_cred_set_fn,
+                     "kernel", "KmodCredSetCurrent", SSFL_KMOD_CONTRACT_CRED);
 
 KMOD_DEPENDS("kernel.fs.vfs", dep_fs_vfs);
 KMOD_DEPENDS("kernel.time.pit", dep_time_pit);
@@ -31,6 +36,117 @@ const kmod_vfs_ops_t *ssfl_vfs_ptr(void) { return ssfl_vfs_i; }
 const kmod_time_ops_t *ssfl_time_ptr(void) { return ssfl_time_i; }
 const kmod_rtc_ops_t *ssfl_rtc_ptr(void) { return ssfl_rtc_i; }
 const kmod_sync_ops_t *ssfl_sync_ptr(void) { return ssfl_sync_i; }
+
+/* ---- 内核凭据桥接 ---- */
+bool ssfl_cred_kernel_available(void)
+{
+    return KmodCredGetCurrent != 0 && KmodCredSetCurrent != 0;
+}
+
+int32_t ssfl_cred_kernel_get(ssfl_cred_t *out)
+{
+    if (!out) return -EINVAL;
+    if (!KmodCredGetCurrent) return -ENOSYS;
+    KmodCredGetCurrent(out);
+    return 0;
+}
+
+int32_t ssfl_cred_kernel_set(const ssfl_cred_t *in)
+{
+    if (!in) return -EINVAL;
+    if (!KmodCredSetCurrent) return -ENOSYS;
+    return KmodCredSetCurrent(in);
+}
+
+void ssfl_cred_sync_from_kernel(ssfl_proc_state *p)
+{
+    if (!p) return;
+    ssfl_cred_t cr;
+    if (ssfl_cred_kernel_get(&cr) != 0) return;
+    p->uid = cr.uid; p->euid = cr.euid; p->suid = cr.suid; p->fsuid = cr.fsuid;
+    p->gid = cr.gid; p->egid = cr.egid; p->sgid = cr.sgid; p->fsgid = cr.fsgid;
+    p->ngroups = cr.ngroups > kSsflCredMaxGroups ? kSsflCredMaxGroups : cr.ngroups;
+    for (uint32_t i = 0; i < kSsflCredMaxGroups; i++) p->groups[i] = cr.groups[i];
+    p->session_id = cr.session_id;
+}
+
+void ssfl_cred_commit(ssfl_proc_state *p)
+{
+    if (!p) return;
+    ssfl_cred_t cr;
+    ssfl_memset(&cr, 0, sizeof(cr));
+    cr.uid = p->uid; cr.euid = p->euid; cr.suid = p->suid; cr.fsuid = p->fsuid;
+    cr.gid = p->gid; cr.egid = p->egid; cr.sgid = p->sgid; cr.fsgid = p->fsgid;
+    cr.ngroups = p->ngroups;
+    for (uint32_t i = 0; i < kSsflCredMaxGroups; i++) cr.groups[i] = p->groups[i];
+    cr.session_id = p->session_id;
+    if (ssfl_cred_kernel_set(&cr) != 0) {
+        /* 内核拒绝或不可用：回读内核当前状态刷新本地，避免两侧漂移。 */
+        ssfl_cred_sync_from_kernel(p);
+    }
+}
+
+bool ssfl_cred_in_group(const ssfl_proc_state *p, uint32_t gid)
+{
+    if (!p) return false;
+    for (uint32_t i = 0; i < p->ngroups && i < kSsflCredMaxGroups; i++) {
+        if (p->groups[i] == gid) return true;
+    }
+    return false;
+}
+
+/* want 为 kSsflAccessR/W/X 位组合；root 对 R/W 放行，执行位仍需任一 x 位。 */
+int32_t ssfl_perm_check(const ssfl_proc_state *p, uint32_t mode,
+                        uint32_t uid, uint32_t gid, uint32_t want)
+{
+    if (!p) return -EACCES;
+    uint32_t reg = mode & 0777u;
+    if (p->fsuid == 0u) {
+        if ((want & kSsflAccessXOk) && (reg & 0111u) == 0) return -EACCES;
+        return 0;
+    }
+    uint32_t bits;
+    if (p->fsuid == uid) bits = (reg >> 6u) & 07u;
+    else if (p->fsgid == gid || ssfl_cred_in_group(p, gid))
+        bits = (reg >> 3u) & 07u;
+    else bits = reg & 07u;
+    if ((want & kSsflAccessROk) && !(bits & 04u)) return -EACCES;
+    if ((want & kSsflAccessWOk) && !(bits & 02u)) return -EACCES;
+    if ((want & kSsflAccessXOk) && !(bits & 01u)) return -EACCES;
+    return 0;
+}
+
+bool ssfl_perm_chmod_allowed(const ssfl_proc_state *p, uint32_t file_uid)
+{
+    if (!p) return false;
+    return p->euid == 0u || p->fsuid == file_uid;
+}
+
+bool ssfl_perm_chown_allowed(const ssfl_proc_state *p)
+{
+    return p && p->euid == 0u;
+}
+
+bool ssfl_parent_rpath(const char *rpath, char *out, uint32_t cap)
+{
+    if (!rpath || !out || cap == 0) return false;
+    size_t len = ssfl_strlen(rpath);
+    if (len == 0 || rpath[0] != '/') {
+        ssfl_strcpy_cap(out, cap, "/");
+        return true;
+    }
+    size_t last = len;
+    while (last > 1 && rpath[last - 1] == '/') last--;
+    size_t slash = last;
+    while (slash > 1 && rpath[slash - 1] != '/') slash--;
+    if (slash <= 1) {
+        ssfl_strcpy_cap(out, cap, "/");
+        return true;
+    }
+    ssfl_memcpy(out, rpath, slash - 1);
+    out[slash - 1] = '\0';
+    return true;
+}
 
 ssfl_proc_state g_procs[kMaxProc];
 ssfl_pipe g_pipes[kMaxPipes];
@@ -164,6 +280,10 @@ ssfl_proc_state *ssfl_proc_find_locked(int32_t pid, bool create)
     free_slot->pgid = pid;
     free_slot->sid = pid;
     free_slot->dumpable = 1u;
+    /* 缺省本地 root 凭据；内核 cred 可用时以内核当前身份回填。 */
+    free_slot->uid = free_slot->euid = free_slot->suid = free_slot->fsuid = 0u;
+    free_slot->gid = free_slot->egid = free_slot->sgid = free_slot->fsgid = 0u;
+    ssfl_cred_sync_from_kernel(free_slot);
     ssfl_strcpy_cap(free_slot->cwd, sizeof(free_slot->cwd), "/mp");
     free_slot->cwd_len = (uint32_t)ssfl_strlen(free_slot->cwd);
     return free_slot;
@@ -415,6 +535,8 @@ int32_t ssfl_mod_init(void)
 {
     if (!ssfl_vfs || !ssfl_time || !ssfl_rtc || !sync) return KMOD_ERR_UNRESOLVED;
     g_ready = true;
+    if (!ssfl_cred_kernel_available())
+        kprintf_("[ssfl] kernel.cred.v1 unavailable: local root credential fallback\n");
     int32_t erc = KmodEcoRegisterTable(KMOD_ECO_EXTERNAL, "kernel.ssfl.linux",
                                        g_ssfl_eco_table,
                                        KMOD_ECO_SYSCALL_MAX);

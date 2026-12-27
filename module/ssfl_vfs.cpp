@@ -584,13 +584,57 @@ int32_t ssfl_open_common(uint64_t upath, int32_t dirfd, uint64_t flags,
     int32_t sky_fd = -1;
     ssfl_stat st_before;
     bool existed = (ssfl_stat_path_internal(upath, dirfd, true, &st_before) == 0);
+    /* 按当前 fsuid/fsgid/附加组做 UNIX 权限门禁；已存在文件校验 R/W，
+     * 新建文件先校验父目录 W|X。 */
+    {
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *cur = ssfl_proc_find_locked(ssfl_cur_pid(), true);
+        ssfl_cred_sync_from_kernel(cur);
+        if (existed) {
+            uint32_t want = kSsflAccessROk;
+            if ((uflags & kLinuxO_ACCMODE) == kLinuxO_WRONLY)
+                want = kSsflAccessWOk;
+            else if ((uflags & kLinuxO_ACCMODE) == kLinuxO_RDWR)
+                want = kSsflAccessROk | kSsflAccessWOk;
+            if (uflags & kLinuxO_TRUNC) want |= kSsflAccessWOk;
+            if (ssfl_perm_check(cur, st_before.st_mode, st_before.st_uid,
+                                st_before.st_gid, want) != 0) {
+                ssfl_unlock(fl);
+                return -EACCES;
+            }
+        } else if (uflags & kLinuxO_CREAT) {
+            char par[kPathMax];
+            ssfl_parent_rpath(pi.rpath, par, sizeof(par));
+            ssfl_stat stp;
+            if (ssfl_fs_stat_rpath(par, true, &stp) == 0 &&
+                ssfl_perm_check(cur, stp.st_mode, stp.st_uid, stp.st_gid,
+                                kSsflAccessWOk | kSsflAccessXOk) != 0) {
+                ssfl_unlock(fl);
+                return -EACCES;
+            }
+        }
+        ssfl_unlock(fl);
+    }
     rc = ssfl_vfs->open(pi.rpath, vflags, &sky_fd);
     if (rc == 0) {
         const char *bname = pi.vpath;
         for (const char *q = pi.vpath; *q; q++) if (*q == '/') bname = q + 1;
         ssfl_inotify_emit(pi.vpath, 0x20u, bname); /* IN_OPEN */
-        if ((uflags & kLinuxO_CREAT) && !existed)
+        if ((uflags & kLinuxO_CREAT) && !existed) {
             ssfl_inotify_emit(pi.vpath, 0x100u, bname); /* IN_CREATE */
+            /* 新建对象按 umask 落权限，并归当前 fsuid/fsgid 所有（仅 ext4）。 */
+            if (ssfl_fs_fstype(pi.rpath) != KMOD_VFS_FST_FATFS) {
+                uint64_t fl = ssfl_lock();
+                ssfl_proc_state *cur = ssfl_proc_find_locked(ssfl_cur_pid(), true);
+                uint32_t new_mode = ((uint32_t)mode & 0777u) &
+                                    ~(cur ? cur->umask : 022u);
+                uint32_t cfsuid = cur ? cur->fsuid : 0u;
+                uint32_t cfsgid = cur ? cur->fsgid : 0u;
+                ssfl_unlock(fl);
+                ext4_chmod(pi.rpath, new_mode);
+                ext4_chown(pi.rpath, cfsuid, cfsgid);
+            }
+        }
         ssfl_fd_meta m;
         ssfl_memset(&m, 0, sizeof(m));
         m.is_dir = 0; m.sky_fd = sky_fd; m.kind = SSFL_VK_REAL;
@@ -1043,7 +1087,7 @@ uint64_t ssfl_stat_common(uint64_t upath, int32_t dirfd, uint64_t ubuf,
     return 0;
 }
 
-uint64_t ssfl_access_common(uint64_t upath, int32_t dirfd)
+uint64_t ssfl_access_common(uint64_t upath, int32_t dirfd, uint32_t mode)
 {
     ssfl_path_info pi;
     int32_t rc = ssfl_resolve_info(upath, dirfd, &pi);
@@ -1060,14 +1104,20 @@ uint64_t ssfl_access_common(uint64_t upath, int32_t dirfd)
         return rc < 0 ? (uint64_t)(int64_t)rc : 0;
     }
     if (pi.kind != SSFL_VK_REAL) return (uint64_t)(int64_t)-ENOENT;
-    int32_t sky_fd = -1;
-    rc = ssfl_vfs->open(pi.rpath, KMOD_VFS_O_RDONLY, &sky_fd);
-    if (rc == 0) {
-        ssfl_vfs->close(sky_fd);
-        return 0;
-    }
-    if (ssfl_real_dir_exists(pi.rpath) == 0) return 0;
-    return (uint64_t)(int64_t)-ENOENT;
+    ssfl_stat st;
+    rc = ssfl_stat_path_internal(upath, dirfd, true, &st);
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    uint32_t want = 0;
+    if (mode & kSsflAccessROk) want |= kSsflAccessROk;
+    if (mode & kSsflAccessWOk) want |= kSsflAccessWOk;
+    if (mode & kSsflAccessXOk) want |= kSsflAccessXOk;
+    if (want == 0) return 0; /* F_OK：存在性已由 stat 确认 */
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(ssfl_cur_pid(), true);
+    ssfl_cred_sync_from_kernel(p);
+    int32_t prc = ssfl_perm_check(p, st.st_mode, st.st_uid, st.st_gid, want);
+    ssfl_unlock(fl);
+    return prc == 0 ? 0 : (uint64_t)(int64_t)-EACCES;
 }
 
 void ssfl_fdrec_fill(uint8_t *d, uint64_t ino, uint64_t off,
@@ -1265,15 +1315,39 @@ uint64_t ssfl_getdent_common(uint64_t fd_raw, uint64_t ubuf, uint64_t count)
 
 uint64_t ssfl_mkdir_common(uint64_t upath, int32_t dirfd, uint64_t mode)
 {
-    (void)mode;
     ssfl_path_info pi;
     int32_t rc = ssfl_resolve_info(upath, dirfd, &pi);
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (pi.kind != SSFL_VK_REAL) return (uint64_t)(int64_t)-EEXIST;
     if (ssfl_streq(pi.vpath, "/mp") || ssfl_streq(pi.vpath, "/tmp"))
         return (uint64_t)(int64_t)-EEXIST;
+    char par[kPathMax];
+    ssfl_parent_rpath(pi.rpath, par, sizeof(par));
+    ssfl_stat stp;
+    bool have_par = ssfl_fs_stat_rpath(par, true, &stp) == 0;
+    uint32_t umask = 022u, cfsuid = 0u, cfsgid = 0u;
+    {
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *p = ssfl_proc_find_locked(ssfl_cur_pid(), true);
+        ssfl_cred_sync_from_kernel(p);
+        if (have_par && ssfl_perm_check(p, stp.st_mode, stp.st_uid, stp.st_gid,
+                                        kSsflAccessWOk | kSsflAccessXOk) != 0) {
+            ssfl_unlock(fl);
+            return (uint64_t)(int64_t)-EACCES;
+        }
+        if (p) {
+            umask = p->umask;
+            cfsuid = p->fsuid;
+            cfsgid = p->fsgid;
+        }
+        ssfl_unlock(fl);
+    }
     rc = ssfl_fs_dir_mk_rpath(pi.rpath);
     if (rc == 0) {
+        if (ssfl_fs_fstype(pi.rpath) != KMOD_VFS_FST_FATFS) {
+            ext4_chmod(pi.rpath, ((uint32_t)mode & 0777u) & ~umask);
+            ext4_chown(pi.rpath, cfsuid, cfsgid);
+        }
         const char *bname = pi.vpath;
         for (const char *q = pi.vpath; *q; q++) if (*q == '/') bname = q + 1;
         ssfl_inotify_emit(pi.vpath, 0x100u, bname); /* IN_CREATE */

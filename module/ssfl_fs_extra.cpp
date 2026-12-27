@@ -604,21 +604,7 @@ uint64_t ssfl_faccessat2_common(int32_t dirfd, uint64_t path, uint64_t mode,
             return 0;
         }
     }
-    uint64_t r = ssfl_access_common(path, dirfd);
-    if ((int64_t)r < 0) return r;
-    if (mode == 0) return 0;
-    ssfl_stat st;
-    int32_t rc = ssfl_stat_path_internal(path, dirfd, true, &st);
-    if (rc < 0) return (uint64_t)(int64_t)rc;
-    bool is_dir = (st.st_mode & 0170000u) == kS_IFDIR;
-    if ((mode & 1u) && !is_dir) return (uint64_t)(int64_t)-EACCES;
-    bool can_r = (st.st_mode & 0444u) != 0 || st.st_uid == 0;
-    bool can_w = (st.st_mode & 0222u) != 0 || st.st_uid == 0;
-    bool can_x = (st.st_mode & 0111u) != 0 || st.st_uid == 0;
-    if ((mode & 4u) && !can_r) return (uint64_t)(int64_t)-EACCES;
-    if ((mode & 2u) && !can_w) return (uint64_t)(int64_t)-EACCES;
-    if ((mode & 1u) && !can_x) return (uint64_t)(int64_t)-EACCES;
-    return 0;
+    return ssfl_access_common(path, dirfd, (uint32_t)mode);
 }
 
 uint64_t ssfl_renameat2_common(int32_t od, uint64_t op, int32_t nd,

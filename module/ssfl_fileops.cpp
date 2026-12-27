@@ -285,12 +285,30 @@ uint64_t ssfl_openat2_common(uint64_t dirfd_raw, uint64_t upath_raw,
                                                how[0], how[1]);
 }
 
+/* 删除/重命名要求对父目录有 W|X；这里只校验父目录，sticky 位留待后续。 */
+static int32_t ssfl_check_parent_wx(const char *rpath)
+{
+    char par[kPathMax];
+    ssfl_parent_rpath(rpath, par, sizeof(par));
+    ssfl_stat stp;
+    if (ssfl_fs_stat_rpath(par, true, &stp) != 0) return 0;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(ssfl_cur_pid(), true);
+    ssfl_cred_sync_from_kernel(p);
+    int32_t rc = ssfl_perm_check(p, stp.st_mode, stp.st_uid, stp.st_gid,
+                                 kSsflAccessWOk | kSsflAccessXOk);
+    ssfl_unlock(fl);
+    return rc;
+}
+
 uint64_t ssfl_unlink_common(uint64_t upath, int32_t dirfd, bool is_dir)
 {
     ssfl_path_info pi;
     int32_t rc = ssfl_resolve_info(upath, dirfd, &pi);
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (pi.kind != SSFL_VK_REAL) return (uint64_t)(int64_t)-ENOENT;
+    if (ssfl_check_parent_wx(pi.rpath) != 0)
+        return (uint64_t)(int64_t)-EACCES;
     char *rp = pi.rpath;
     uint32_t fst = ssfl_fs_fstype(rp);
     if (fst == KMOD_VFS_FST_FATFS)
@@ -319,6 +337,9 @@ uint64_t ssfl_rename_common(uint64_t olddir_raw, uint64_t oldpath,
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (opi.kind != SSFL_VK_REAL || npi.kind != SSFL_VK_REAL)
         return (uint64_t)(int64_t)-ENOENT;
+    if (ssfl_check_parent_wx(opi.rpath) != 0 ||
+        ssfl_check_parent_wx(npi.rpath) != 0)
+        return (uint64_t)(int64_t)-EACCES;
     uint32_t fst = ssfl_fs_fstype(opi.rpath);
     if (fst != ssfl_fs_fstype(npi.rpath)) return (uint64_t)(int64_t)-EXDEV;
     if (fst == KMOD_VFS_FST_FATFS) rc = fatfs_rename(opi.rpath, npi.rpath);
@@ -410,6 +431,15 @@ uint64_t ssfl_chmod_common(uint64_t upath, int32_t dirfd, uint64_t mode,
         rc = ssfl_real_path_of(upath, dirfd, rp, sizeof(rp));
     }
     if (rc < 0) return (uint64_t)(int64_t)rc;
+    ssfl_stat st;
+    if (ssfl_fs_stat_rpath(rp, true, &st) == 0) {
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *p = ssfl_proc_find_locked(ssfl_cur_pid(), true);
+        ssfl_cred_sync_from_kernel(p);
+        bool ok = ssfl_perm_chmod_allowed(p, st.st_uid);
+        ssfl_unlock(fl);
+        if (!ok) return (uint64_t)(int64_t)-EPERM;
+    }
     if (ssfl_fs_fstype(rp) == KMOD_VFS_FST_FATFS) return 0;
     rc = ext4_chmod(rp, (uint32_t)mode & 07777u);
     return (uint64_t)(int64_t)ssfl_norm_rc(rc);
@@ -429,6 +459,14 @@ uint64_t ssfl_chown_common(uint64_t upath, int32_t dirfd, uint64_t uid,
         rc = ssfl_real_path_of(upath, dirfd, rp, sizeof(rp));
     }
     if (rc < 0) return (uint64_t)(int64_t)rc;
+    {
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *p = ssfl_proc_find_locked(ssfl_cur_pid(), true);
+        ssfl_cred_sync_from_kernel(p);
+        bool ok = ssfl_perm_chown_allowed(p);
+        ssfl_unlock(fl);
+        if (!ok) return (uint64_t)(int64_t)-EPERM;
+    }
     if (ssfl_fs_fstype(rp) == KMOD_VFS_FST_FATFS) return 0;
     rc = ext4_chown(rp, (uint32_t)uid, (uint32_t)gid);
     return (uint64_t)(int64_t)ssfl_norm_rc(rc);

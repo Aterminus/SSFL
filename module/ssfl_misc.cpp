@@ -547,6 +547,7 @@ uint64_t ssfl_setuid_common(uint64_t uid)
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
     if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
     uint32_t u = (uint32_t)uid;
     if (p->euid == 0) {
         p->uid = p->euid = p->suid = p->fsuid = u;
@@ -556,6 +557,7 @@ uint64_t ssfl_setuid_common(uint64_t uid)
         ssfl_unlock(fl);
         return (uint64_t)(int64_t)-EPERM;
     }
+    ssfl_cred_commit(p);
     ssfl_unlock(fl);
     return 0;
 }
@@ -567,6 +569,7 @@ uint64_t ssfl_setgid_common(uint64_t gid)
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
     if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
     uint32_t g = (uint32_t)gid;
     if (p->euid == 0) {
         p->gid = p->egid = p->sgid = p->fsgid = g;
@@ -576,6 +579,7 @@ uint64_t ssfl_setgid_common(uint64_t gid)
         ssfl_unlock(fl);
         return (uint64_t)(int64_t)-EPERM;
     }
+    ssfl_cred_commit(p);
     ssfl_unlock(fl);
     return 0;
 }
@@ -588,6 +592,7 @@ uint64_t ssfl_setreuid_common(uint64_t ruid_raw, uint64_t euid_raw)
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
     if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
     if (p->euid != 0) {
         if (ruid != -1 && (uint32_t)ruid != p->uid && (uint32_t)ruid != p->euid) {
             ssfl_unlock(fl); return (uint64_t)(int64_t)-EPERM;
@@ -601,6 +606,7 @@ uint64_t ssfl_setreuid_common(uint64_t ruid_raw, uint64_t euid_raw)
     if (euid != -1) p->euid = (uint32_t)euid;
     if (ruid != -1 || euid != -1) p->suid = p->euid;
     p->fsuid = p->euid;
+    ssfl_cred_commit(p);
     ssfl_unlock(fl);
     return 0;
 }
@@ -613,6 +619,7 @@ uint64_t ssfl_setregid_common(uint64_t rgid_raw, uint64_t egid_raw)
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
     if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
     if (p->euid != 0) {
         if (rgid != -1 && (uint32_t)rgid != p->gid && (uint32_t)rgid != p->egid) {
             ssfl_unlock(fl); return (uint64_t)(int64_t)-EPERM;
@@ -626,6 +633,7 @@ uint64_t ssfl_setregid_common(uint64_t rgid_raw, uint64_t egid_raw)
     if (egid != -1) p->egid = (uint32_t)egid;
     if (rgid != -1 || egid != -1) p->sgid = p->egid;
     p->fsgid = p->egid;
+    ssfl_cred_commit(p);
     ssfl_unlock(fl);
     return 0;
 }
@@ -638,6 +646,7 @@ uint64_t ssfl_setresuid_common(uint64_t r_raw, uint64_t e_raw, uint64_t s_raw)
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
     if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
     if (p->euid != 0) {
         if (r != -1 && (uint32_t)r != p->uid && (uint32_t)r != p->euid &&
             (uint32_t)r != p->suid) {
@@ -657,6 +666,7 @@ uint64_t ssfl_setresuid_common(uint64_t r_raw, uint64_t e_raw, uint64_t s_raw)
     if (s != -1) p->suid = (uint32_t)s;
     else if (r != -1 || e != -1) p->suid = p->euid;
     p->fsuid = p->euid;
+    ssfl_cred_commit(p);
     ssfl_unlock(fl);
     return 0;
 }
@@ -669,6 +679,7 @@ uint64_t ssfl_setresgid_common(uint64_t r_raw, uint64_t e_raw, uint64_t s_raw)
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
     if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
     if (p->euid != 0) {
         if (r != -1 && (uint32_t)r != p->gid && (uint32_t)r != p->egid &&
             (uint32_t)r != p->sgid) {
@@ -688,6 +699,7 @@ uint64_t ssfl_setresgid_common(uint64_t r_raw, uint64_t e_raw, uint64_t s_raw)
     if (s != -1) p->sgid = (uint32_t)s;
     else if (r != -1 || e != -1) p->sgid = p->egid;
     p->fsgid = p->egid;
+    ssfl_cred_commit(p);
     ssfl_unlock(fl);
     return 0;
 }
@@ -699,6 +711,7 @@ uint64_t ssfl_getresgid_common(uint64_t r, uint64_t e, uint64_t s)
     if (!r || !e || !s) return (uint64_t)(int64_t)-EFAULT;
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    ssfl_cred_sync_from_kernel(p);
     uint32_t rg = p ? p->gid : 0, eg = p ? p->egid : 0, sg = p ? p->sgid : 0;
     ssfl_unlock(fl);
     if (!ssfl_copy_to_user(r, &rg, 4u) || !ssfl_copy_to_user(e, &eg, 4u) ||
@@ -715,10 +728,13 @@ uint64_t ssfl_setfsuid_common(uint64_t uid_raw)
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
     if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
     uint32_t old = p->fsuid;
     if (p->euid == 0 || (uint32_t)uid == p->uid || (uint32_t)uid == p->euid ||
-        (uint32_t)uid == p->suid || (uint32_t)uid == p->fsuid)
+        (uint32_t)uid == p->suid || (uint32_t)uid == p->fsuid) {
         p->fsuid = (uint32_t)uid;
+        ssfl_cred_commit(p);
+    }
     ssfl_unlock(fl);
     return old;
 }
@@ -731,10 +747,13 @@ uint64_t ssfl_setfsgid_common(uint64_t gid_raw)
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
     if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
     uint32_t old = p->fsgid;
     if (p->euid == 0 || (uint32_t)gid == p->gid || (uint32_t)gid == p->egid ||
-        (uint32_t)gid == p->sgid || (uint32_t)gid == p->fsgid)
+        (uint32_t)gid == p->sgid || (uint32_t)gid == p->fsgid) {
         p->fsgid = (uint32_t)gid;
+        ssfl_cred_commit(p);
+    }
     ssfl_unlock(fl);
     return old;
 }
@@ -745,6 +764,7 @@ uint64_t ssfl_getuid_common(void)
     if (pid < 0) return 0;
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    ssfl_cred_sync_from_kernel(p);
     uint32_t v = p ? p->uid : 0;
     ssfl_unlock(fl);
     return v;
@@ -756,6 +776,7 @@ uint64_t ssfl_geteuid_common(void)
     if (pid < 0) return 0;
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    ssfl_cred_sync_from_kernel(p);
     uint32_t v = p ? p->euid : 0;
     ssfl_unlock(fl);
     return v;
@@ -767,6 +788,7 @@ uint64_t ssfl_getgid_common(void)
     if (pid < 0) return 0;
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    ssfl_cred_sync_from_kernel(p);
     uint32_t v = p ? p->gid : 0;
     ssfl_unlock(fl);
     return v;
@@ -778,6 +800,7 @@ uint64_t ssfl_getegid_common(void)
     if (pid < 0) return 0;
     uint64_t fl = ssfl_lock();
     ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    ssfl_cred_sync_from_kernel(p);
     uint32_t v = p ? p->egid : 0;
     ssfl_unlock(fl);
     return v;
@@ -850,27 +873,53 @@ uint64_t ssfl_getsid_common(uint64_t pid_raw)
 /* ---- 能力、调度、优先级 ---- */
 uint64_t ssfl_getgroups_common2(uint64_t size, uint64_t list)
 {
-    if (size > 65536u) return (uint64_t)(int64_t)-EINVAL;
-    if (size == 0) return 0;
-    if (!list) return (uint64_t)(int64_t)-EFAULT;
-    /* 兼容层默认进程附加组为空，返回 0 个组。 */
-    uint32_t zero[16];
-    ssfl_memset(zero, 0, sizeof(zero));
-    uint64_t n = size > 16u ? 16u : size;
-    if (!ssfl_copy_to_user(list, zero, n * 4u))
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
+    if (size > kSsflCredMaxGroups) return (uint64_t)(int64_t)-EINVAL;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
+    if (size == 0) {
+        /* getgroups(0, NULL) 返回附加组数量。 */
+        uint32_t n = p->ngroups;
+        ssfl_unlock(fl);
+        return (uint64_t)n;
+    }
+    if (!list) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EFAULT; }
+    if (size < p->ngroups) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EINVAL; }
+    uint32_t local[kSsflCredMaxGroups];
+    for (uint32_t i = 0; i < kSsflCredMaxGroups; i++) local[i] = p->groups[i];
+    ssfl_unlock(fl);
+    if (!ssfl_copy_to_user(list, local, (uint64_t)p->ngroups * 4u))
         return (uint64_t)(int64_t)-EFAULT;
     return 0;
 }
 
 uint64_t ssfl_setgroups_common(uint64_t size, uint64_t list)
 {
-    if (size > 65536u) return (uint64_t)(int64_t)-EINVAL;
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
+    if (size > kSsflCredMaxGroups) return (uint64_t)(int64_t)-EINVAL;
     if (size && !list) return (uint64_t)(int64_t)-EFAULT;
-    for (uint64_t i = 0; i < size && i < 64u; i++) {
-        uint32_t gid = 0;
-        if (!ssfl_copy_from_user(&gid, list + i * 4u, 4u))
+    uint32_t new_groups[kSsflCredMaxGroups];
+    ssfl_memset(new_groups, 0, sizeof(new_groups));
+    for (uint64_t i = 0; i < size; i++) {
+        if (!ssfl_copy_from_user(&new_groups[i], list + i * 4u, 4u))
             return (uint64_t)(int64_t)-EFAULT;
     }
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    if (!p) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENFILE; }
+    ssfl_cred_sync_from_kernel(p);
+    if (p->euid != 0) {
+        ssfl_unlock(fl);
+        return (uint64_t)(int64_t)-EPERM;
+    }
+    p->ngroups = (uint32_t)size;
+    for (uint32_t i = 0; i < kSsflCredMaxGroups; i++) p->groups[i] = new_groups[i];
+    ssfl_cred_commit(p);
+    ssfl_unlock(fl);
     return 0;
 }
 

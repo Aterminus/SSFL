@@ -83,6 +83,33 @@ constexpr uint32_t kS_IFREG = 0100000u;
 constexpr uint32_t kS_IFDIR = 0040000u;
 constexpr uint32_t kS_IFCHR = 0020000u;
 
+/* ---- 内核凭据 ABI 镜像（与 kernel/include/security/sky_cred.h 同布局） ----
+ * 头文件由内核侧 Agent 并行提供；本模块保留一份定长镜像，符号经
+ * "kernel.cred.v1" 契约导入，缺失时退回本地 root 状态。 */
+constexpr uint32_t kSsflCredMaxGroups = 32u;
+constexpr uint32_t kSsflCredInvalidId = 0xFFFFFFFFu;
+constexpr uint32_t kSsflAccessFOk = 0u;
+constexpr uint32_t kSsflAccessXOk = 1u;
+constexpr uint32_t kSsflAccessWOk = 2u;
+constexpr uint32_t kSsflAccessROk = 4u;
+
+#define SSFL_KMOD_CONTRACT_CRED "kernel.cred.v1"
+
+struct ssfl_cred_t {
+    uint32_t uid, euid, suid, fsuid;
+    uint32_t gid, egid, sgid, fsgid;
+    uint32_t ngroups;
+    uint32_t groups[kSsflCredMaxGroups];
+    uint32_t session_id;
+    uint32_t securebits;
+};
+static_assert(sizeof(ssfl_cred_t) == 172u, "sky_cred_t mirror layout");
+
+/* 与 kernel sky_cred.h 对齐：GetCurrent 无返回值（无上下文写 root），
+ * SetCurrent 返回 0 / 负 errno。 */
+typedef void (*ssfl_cred_get_fn)(ssfl_cred_t *out);
+typedef int32_t (*ssfl_cred_set_fn)(const ssfl_cred_t *in);
+
 /* ============================================================================
  * 虚拟文件地址层：每个进程看到独立的虚拟命名空间
  *   /            虚拟根目录（mp dev proc tmp）
@@ -199,10 +226,13 @@ struct ssfl_proc_state {
     uint32_t exe_len;
     char cwd[kPathMax];
     char exe_path[kPathMax];
-    /* POSIX 身份与作业控制：兼容层以 uid/gid 0 为初始身份。 */
+    /* POSIX 身份与作业控制：初始身份镜像内核当前 cred（缺省退回 root 0）。 */
     uint32_t uid, euid, suid;
     uint32_t gid, egid, sgid;
     uint32_t fsuid, fsgid;
+    uint32_t ngroups;
+    uint32_t groups[kSsflCredMaxGroups];
+    uint32_t session_id;
     int32_t pgid, sid;
     uint32_t personality;
     uint32_t no_new_privs;
@@ -454,7 +484,7 @@ uint64_t ssfl_lseek_common(uint64_t fd_raw, int64_t offset, uint64_t whence);
 uint64_t ssfl_fstat_common(uint64_t fd_raw, uint64_t ubuf);
 int32_t ssfl_stat_path_internal(uint64_t upath, int32_t dirfd, bool follow, ssfl_stat *st);
 uint64_t ssfl_stat_common(uint64_t upath, int32_t dirfd, uint64_t ubuf, bool follow);
-uint64_t ssfl_access_common(uint64_t upath, int32_t dirfd);
+uint64_t ssfl_access_common(uint64_t upath, int32_t dirfd, uint32_t mode);
 void ssfl_fdrec_fill(uint8_t *d, uint64_t ino, uint64_t off, const char *name, size_t nlen, uint8_t dtype);
 void ssfl_uint_name(uint32_t v, char *out, uint32_t cap);
 bool ssfl_vdir_entry_at(uint8_t vdir, uint32_t idx, char *name, uint32_t cap, uint8_t *dtype, uint64_t *ino);
@@ -803,6 +833,23 @@ uint64_t ssfl_getuid_common(void);
 uint64_t ssfl_geteuid_common(void);
 uint64_t ssfl_getgid_common(void);
 uint64_t ssfl_getegid_common(void);
+
+/* ---- 凭据桥接与权限判定（ssfl_core.cpp） ---- */
+bool ssfl_cred_kernel_available(void);
+int32_t ssfl_cred_kernel_get(ssfl_cred_t *out);
+int32_t ssfl_cred_kernel_set(const ssfl_cred_t *in);
+/* 从内核当前 cred 回填本地进程状态；内核符号缺失时保留本地值。 */
+void ssfl_cred_sync_from_kernel(ssfl_proc_state *p);
+/* 把本地进程状态提交到内核 cred；失败时回读内核刷新本地。 */
+void ssfl_cred_commit(ssfl_proc_state *p);
+bool ssfl_cred_in_group(const ssfl_proc_state *p, uint32_t gid);
+/* want 为 kSsflAccessR/W/X 位组合；返回 0 放行，-EACCES 拒绝。 */
+int32_t ssfl_perm_check(const ssfl_proc_state *p, uint32_t mode,
+                        uint32_t uid, uint32_t gid, uint32_t want);
+bool ssfl_perm_chmod_allowed(const ssfl_proc_state *p, uint32_t file_uid);
+bool ssfl_perm_chown_allowed(const ssfl_proc_state *p);
+/* 取父目录 rpath（就地改写副本）；失败返回 false。 */
+bool ssfl_parent_rpath(const char *rpath, char *out, uint32_t cap);
 uint64_t ssfl_setpgid_common(uint64_t pid, uint64_t pgid);
 uint64_t ssfl_getpgid_common(uint64_t pid);
 uint64_t ssfl_setsid_common(void);
