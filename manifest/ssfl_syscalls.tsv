@@ -334,6 +334,7 @@
 332	statx	文件与目录	完整	读取扩展路径状态
 333	io_pgetevents	文件与目录	受限	批量读取异步输入输出事件
 334	rseq	IPC	完整	重启可重启序列
+335	skygui	系统控制	完整	Linux GUI 窗口创建提交轮询销毁与原生桌面桥接
 424	pidfd_send_signal	进程	完整	通过进程描述符发送信号
 425	io_uring_setup	安全与审计	受限	创建 io_uring 实例
 426	io_uring_enter	安全与审计	受限	提交 io_uring 请求

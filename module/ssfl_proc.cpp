@@ -369,6 +369,7 @@ uint64_t ssfl_dir_mk_common(uint64_t upath, uint64_t mode)
 uint64_t ssfl_exit_common(uint64_t code)
 {
     int32_t pid = ssfl_cur_pid();
+    ssfl_gui_release_pid(pid);
     for (int32_t fd = 3; fd < kMaxFd; fd++)
         (void)ssfl_close_common((uint64_t)fd);
     if (pid >= 0) {
@@ -904,7 +905,7 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)frame;
     if (!ssfl_ready()) return (uint64_t)(int64_t)-ENOSYS;
-    if (tool_id != 0u) return (uint64_t)(int64_t)-EINVAL;
+    if (tool_id != 0u && tool_id != 1u) return (uint64_t)(int64_t)-EINVAL;
     proc_t *caller = Schedule::this_proc();
     if (!caller || !caller->pagemap) return (uint64_t)(int64_t)-ESRCH;
 
@@ -913,32 +914,45 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
     const uint64_t u_argv = arena;
     const uint64_t u_envp = arena + 0x800u;
     const uint64_t u_ld   = arena + 0x1000u;
-    const uint64_t u_gcc  = arena + 0x1040u;
-    if (!ssfl_copy_to_user(u_ld, "/mp/linux_ld.so", 16) ||
-        !ssfl_copy_to_user(u_gcc, "/mp/gcc", 8)) {
+    const uint64_t u_arg2 = arena + 0x1040u;
+    const char *prog_path = tool_id == 0u ? "/mp/linux_ld.so" : "/mp/linuxgui_demo";
+    const char *exe_path  = tool_id == 0u ? "/mp/gcc" : "/mp/linuxgui_demo";
+    if (!ssfl_copy_to_user(u_ld, prog_path,
+                           (uint32_t)ssfl_strlen(prog_path) + 1u)) {
         ssfl_user_arena_free(arena);
         return (uint64_t)(int64_t)-EFAULT;
     }
 
     uint64_t argv_va[32];
     uint32_t argc = 0;
-    argv_va[argc++] = u_ld;
-    argv_va[argc++] = u_gcc;
-    static const char *const tool_args[] = {
-        "-B/mp/", "-O0", "-nostdinc", "-nostdlib", "-static", "-no-pie",
-        "-fno-stack-protector", "-o", "/mp/hello_linux", "/mp/gcc_hello.c",
-        nullptr
-    };
     uint64_t str_cur = arena + 0x1100u;
-    for (uint32_t i = 0; tool_args[i]; i++) {
-        uint32_t len = (uint32_t)ssfl_strlen(tool_args[i]) + 1u;
-        if (argc + 1u >= 32u ||
-            !ssfl_copy_to_user(str_cur, tool_args[i], len)) {
+
+    if (tool_id == 0u) {
+        if (!ssfl_copy_to_user(u_arg2, "/mp/gcc", 8)) {
             ssfl_user_arena_free(arena);
-            return (uint64_t)(int64_t)(argc + 1u >= 32u ? -E2BIG : -EFAULT);
+            return (uint64_t)(int64_t)-EFAULT;
         }
-        argv_va[argc++] = str_cur;
-        str_cur += (len + 15u) & ~15u;
+        argv_va[argc++] = u_ld;
+        argv_va[argc++] = u_arg2;
+        static const char *const tool_args[] = {
+            "-B/mp/", "-O0", "-nostdinc", "-nostdlib", "-static", "-no-pie",
+            "-fno-stack-protector", "-o", "/mp/hello_linux", "/mp/gcc_hello.c",
+            nullptr
+        };
+        for (uint32_t i = 0; tool_args[i]; i++) {
+            uint32_t len = (uint32_t)ssfl_strlen(tool_args[i]) + 1u;
+            if (argc + 1u >= 32u ||
+                !ssfl_copy_to_user(str_cur, tool_args[i], len)) {
+                ssfl_user_arena_free(arena);
+                return (uint64_t)(int64_t)(argc + 1u >= 32u ? -E2BIG : -EFAULT);
+            }
+            argv_va[argc++] = str_cur;
+            str_cur += (len + 15u) & ~15u;
+        }
+    } else {
+        /* 静态 ET_EXEC 直接由 sys_load 装载，不套 ld.so 解释器（与 execve
+           对无 PT_INTERP 的 ELF 的处理一致）。 */
+        argv_va[argc++] = u_ld;
     }
     argv_va[argc++] = 0u;
     if (!ssfl_copy_to_user(u_argv, argv_va, (uint64_t)argc * 8u)) {
@@ -973,13 +987,13 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
     ssfl_user_arena_free(arena);
     if ((int64_t)loaded < 0) return loaded;
     int32_t child = (int32_t)loaded;
-    ssfl_auxv_finalize_child(child, "/mp/linux_ld.so");
+    ssfl_auxv_finalize_child(child, prog_path);
     {
         ssfl_proc_state *cp = nullptr;
         uint64_t fl = ssfl_lock();
         cp = ssfl_proc_find_locked(child, true);
         if (cp) {
-            ssfl_strcpy_cap(cp->exe_path, sizeof(cp->exe_path), "/mp/gcc");
+            ssfl_strcpy_cap(cp->exe_path, sizeof(cp->exe_path), exe_path);
             cp->exe_len = (uint32_t)ssfl_strlen(cp->exe_path);
         }
         ssfl_unlock(fl);

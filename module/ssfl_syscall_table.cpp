@@ -341,6 +341,7 @@ extern "C" uint64_t ssfl_eco_entry_331(uint64_t, uint64_t, uint64_t, uint64_t, u
 extern "C" uint64_t ssfl_eco_entry_332(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
 extern "C" uint64_t ssfl_eco_entry_333(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
 extern "C" uint64_t ssfl_eco_entry_334(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
+extern "C" uint64_t ssfl_eco_entry_335(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
 extern "C" uint64_t ssfl_eco_entry_424(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
 extern "C" uint64_t ssfl_eco_entry_425(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
 extern "C" uint64_t ssfl_eco_entry_426(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
@@ -380,7 +381,7 @@ extern "C" uint64_t ssfl_eco_entry_459(uint64_t, uint64_t, uint64_t, uint64_t, u
 extern "C" uint64_t ssfl_eco_entry_460(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
 extern "C" uint64_t ssfl_eco_entry_461(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, void *);
 
-extern "C" const uint32_t g_ssfl_eco_count = 373u;
+extern "C" const uint32_t g_ssfl_eco_count = 374u;
 
 kmod_syscall_fn g_ssfl_eco_table[KMOD_ECO_SYSCALL_MAX] = {
     ssfl_eco_entry_0, /* 0 SSFL_NR_read */
@@ -718,7 +719,7 @@ kmod_syscall_fn g_ssfl_eco_table[KMOD_ECO_SYSCALL_MAX] = {
     ssfl_eco_entry_332, /* 332 SSFL_NR_statx */
     ssfl_eco_entry_333, /* 333 SSFL_NR_io_pgetevents */
     ssfl_eco_entry_334, /* 334 SSFL_NR_rseq */
-    nullptr, /* 335 未定义/空洞 */
+    ssfl_eco_entry_335, /* 335 SSFL_NR_skygui */
     nullptr, /* 336 未定义/空洞 */
     nullptr, /* 337 未定义/空洞 */
     nullptr, /* 338 未定义/空洞 */

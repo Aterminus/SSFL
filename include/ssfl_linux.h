@@ -350,6 +350,7 @@
 #define SSFL_NR_statx 332u
 #define SSFL_NR_io_pgetevents 333u
 #define SSFL_NR_rseq 334u
+#define SSFL_NR_skygui 335u
 #define SSFL_NR_pidfd_send_signal 424u
 #define SSFL_NR_io_uring_setup 425u
 #define SSFL_NR_io_uring_enter 426u

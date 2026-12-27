@@ -558,6 +558,7 @@ SSFL_ENTRY(331, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(332, return ssfl_statx_common(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(333, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(334, return ssfl_rseq_common(a0, a1, a2, a3);)
+SSFL_ENTRY(335, return ssfl_gui_client_entry(a0, a1, a2, a3, a4, a5, frame);)
 SSFL_ENTRY(424, return ssfl_pidfd_send_signal_common(a0, a1, a2, a3);)
 SSFL_ENTRY(425, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(426, return ssfl_errc(-EOPNOTSUPP);)
@@ -599,4 +600,4 @@ SSFL_ENTRY(461, return ssfl_errc(-EOPNOTSUPP);)
 
 #undef SSFL_ENTRY
 
-extern const uint32_t g_supported_count = 354u;
+extern const uint32_t g_supported_count = 355u;

@@ -441,6 +441,7 @@ KMOD_EXPORT_NAMESPACE("ssfl.linux", ssfl_ns);
 KMOD_EXPORT_SYSCALL(400u, ssfl_spawn_linux_entry);
 KMOD_EXPORT_SYSCALL(401u, ssfl_wait_child_entry);
 KMOD_EXPORT_SYSCALL(402u, ssfl_launch_tool_entry);
+KMOD_EXPORT_SYSCALL(403u, ssfl_gui_bridge_entry);
 
 KMOD_MANIFEST_FULL("kernel.ssfl.linux", "1.0.0", KMOD_TIER_IMPL,
                    (uint32_t)KMOD_MF_BOOT,

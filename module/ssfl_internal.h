@@ -35,6 +35,15 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
                                            uint64_t a4, uint64_t a5,
                                            void *frame);
 
+/* ---- skygui 客户端调用号 335 / 原生桥槽 403（ssfl_gui.cpp） ---- */
+void ssfl_gui_release_pid(int32_t pid);
+extern "C" uint64_t ssfl_gui_client_entry(uint64_t a0, uint64_t a1, uint64_t a2,
+                                          uint64_t a3, uint64_t a4, uint64_t a5,
+                                          void *frame);
+extern "C" uint64_t ssfl_gui_bridge_entry(uint64_t a0, uint64_t a1, uint64_t a2,
+                                          uint64_t a3, uint64_t a4, uint64_t a5,
+                                          void *frame);
+
 extern "C" kmod_syscall_fn g_ssfl_eco_table[KMOD_ECO_SYSCALL_MAX];
 extern "C" const uint32_t g_ssfl_eco_count;
 extern const uint32_t g_supported_count;

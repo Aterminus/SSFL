@@ -18,7 +18,7 @@ MOD_SRCS := module/ssfl_core.cpp module/ssfl_vfs.cpp module/ssfl_fileops.cpp \
             module/ssfl_mem.cpp module/ssfl_proc.cpp module/ssfl_signal.cpp \
             module/ssfl_ipc.cpp module/ssfl_socket.cpp module/ssfl_fs_extra.cpp \
             module/ssfl_misc.cpp module/ssfl_entries.cpp \
-            module/ssfl_syscall_table.cpp
+            module/ssfl_syscall_table.cpp module/ssfl_gui.cpp
 MOD_OBJS := $(patsubst module/%.cpp,$(MOD_OBJDIR)/%.cxx.o,$(MOD_SRCS))
 
 # 与 kernel/Makefile 的 KMOD_CXXFLAGS 保持一致：
