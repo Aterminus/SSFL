@@ -1,3 +1,7 @@
 obj/
 tests/ssfl_probe
 gui/linux_gui_demo
+gui/x11/x11_server
+gui/x11/x11_demo
+gui/wayland/wayland_server
+gui/wayland/wayland_demo

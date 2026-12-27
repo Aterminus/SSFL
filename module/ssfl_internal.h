@@ -700,6 +700,10 @@ uint64_t ssfl_memfd_create_common(uint64_t name, uint64_t flags);
 uint64_t ssfl_memfd_secret_common(uint64_t flags);
 bool ssfl_memfd_read(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
                      uint64_t offset, bool has_offset, uint64_t *out);
+/* 供 mmap 取后备物理帧快照：锁定对象、确保 want_bytes 存在，phys_out 填帧号；
+ * 返回真实页数，失败返回 0。帧的共享引用由 mmap 挂载时 RefSharedPhys 建立。 */
+uint32_t ssfl_memfd_backing_snapshot(const ssfl_fd_meta *m, uint32_t want_bytes,
+                                      uint64_t *phys_out);
 bool ssfl_memfd_write(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
                       uint64_t offset, bool has_offset, uint64_t *out);
 bool ssfl_memfd_lseek(const ssfl_fd_meta *m, int64_t offset, uint64_t whence,

@@ -14,6 +14,14 @@ constexpr int32_t kRingCap = 2048;
 constexpr int32_t kPktMax = 512;
 constexpr int32_t kMaxAddrs = 128;
 constexpr int32_t kMaxPending = 10;
+constexpr int32_t kMaxAnc = 4;
+constexpr uint32_t kSolSocket = 1u;
+constexpr uint32_t kScmRights = 1u;
+/* Linux x86_64 cmsghdr：cmsg_len(size_t=8) + cmsg_level(int) + cmsg_type(int)，
+ * 数据从偏移 16 开始；传一个 int fd 的 CMSG_LEN=20、CMSG_SPACE=24。 */
+constexpr uint32_t kCmsgHdrLen = 16u;
+constexpr uint32_t kCmsgLenOneFd = 20u;
+constexpr uint32_t kCmsgSpaceOneFd = 24u;
 
 constexpr uint16_t kAfUnix = 1;
 constexpr uint16_t kAfInet = 2;
@@ -50,6 +58,16 @@ struct ssfl_sock_pkt {
     uint8_t data[kPktMax];
 };
 
+/* SCM_RIGHTS 待接收附属对象：队列中的每条记录持有目标对象的一份额外引用，
+ * 接收时把该引用转移给调用者新建的 fd；socket 销毁时整体释放，不泄漏、不双重释放。 */
+struct ssfl_sock_anc {
+    int32_t used;
+    uint8_t kind;
+    int32_t obj_id;
+    uint32_t flags;
+    char vpath[kPathMax];
+};
+
 struct ssfl_sock_obj {
     int32_t used;
     int32_t refs;
@@ -73,6 +91,9 @@ struct ssfl_sock_obj {
     uint32_t rx_head;
     uint32_t rx_count;
     ssfl_sock_pkt pkts[kMaxRxPkts];
+    ssfl_sock_anc anc[kMaxAnc];
+    int32_t anc_head;
+    int32_t anc_count;
 };
 
 ssfl_sock_pair g_pairs[kMaxPairs];
@@ -307,6 +328,69 @@ uint16_t alloc_ephemeral_port_locked(uint16_t domain, uint16_t type)
     return 0;
 }
 
+/* 可经 SCM_RIGHTS 传递的对象类型：与 dup/close 的引用管理集合一致。 */
+static bool sock_kind_passable(uint8_t kind)
+{
+    return kind == SSFL_VK_MEMFD || kind == SSFL_VK_EVENTFD ||
+           kind == SSFL_VK_TIMERFD || kind == SSFL_VK_EPOLL ||
+           kind == SSFL_VK_SIGNALFD || kind == SSFL_VK_INOTIFY ||
+           kind == SSFL_VK_MQ || kind == SSFL_VK_SOCKET;
+}
+
+int32_t sock_find_peer_locked(int32_t id)
+{
+    ssfl_sock_obj *s = &g_socks[id];
+    if (s->pair_id < 0) return -1;
+    for (int32_t j = 0; j < kMaxSocks; j++) {
+        if (j == id) continue;
+        ssfl_sock_obj *o = &g_socks[j];
+        if (o->used && o->pair_id == s->pair_id && o->side != s->side) return j;
+    }
+    return -1;
+}
+
+void sock_anc_drop_all_locked(ssfl_sock_obj *s)
+{
+    for (int32_t i = 0; i < kMaxAnc; i++) {
+        ssfl_sock_anc *a = &s->anc[i];
+        if (!a->used) continue;
+        ssfl_extra_close(a->kind, a->obj_id);
+        ssfl_memset(a, 0, sizeof(*a));
+    }
+    s->anc_head = 0;
+    s->anc_count = 0;
+}
+
+bool sock_anc_push_locked(ssfl_sock_obj *peer, const ssfl_fd_meta *m)
+{
+    if (peer->anc_count >= kMaxAnc) return false;
+    int32_t slot = (peer->anc_head + peer->anc_count) % kMaxAnc;
+    ssfl_sock_anc *a = &peer->anc[slot];
+    a->used = 1;
+    a->kind = m->kind;
+    a->obj_id = m->obj_id;
+    a->flags = m->flags;
+    ssfl_strcpy_cap(a->vpath, sizeof(a->vpath), m->vpath);
+    peer->anc_count++;
+    ssfl_extra_ref(m->kind, m->obj_id, 1);
+    return true;
+}
+
+bool sock_anc_pop_locked(ssfl_sock_obj *s, ssfl_fd_meta *out)
+{
+    if (s->anc_count <= 0) return false;
+    ssfl_sock_anc *a = &s->anc[s->anc_head];
+    ssfl_memset(out, 0, sizeof(*out));
+    out->kind = a->kind;
+    out->obj_id = a->obj_id;
+    out->flags = a->flags;
+    ssfl_strcpy_cap(out->vpath, sizeof(out->vpath), a->vpath);
+    ssfl_memset(a, 0, sizeof(*a));
+    s->anc_head = (s->anc_head + 1) % kMaxAnc;
+    s->anc_count--;
+    return true;
+}
+
 void sock_obj_unref_locked(int32_t id)
 {
     if (id < 0 || id >= kMaxSocks) return;
@@ -329,6 +413,7 @@ void sock_obj_unref_locked(int32_t id)
             if (o >= 0) sock_obj_unref_locked(o);
         }
     }
+    sock_anc_drop_all_locked(s);
     s->used = 0;
     s->refs = 0;
 }
@@ -1065,10 +1150,13 @@ uint64_t ssfl_sendmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
     if (!ssfl_copy_from_user(hdr, umsg, sizeof(hdr))) return (uint64_t)(int64_t)-EFAULT;
     uint64_t name = 0, iovp = 0, iovlen = 0;
     uint32_t namelen = 0;
+    uint64_t control = 0, controllen = 0;
     ssfl_memcpy(&name, hdr + 0, 8u);
     ssfl_memcpy(&namelen, hdr + 8, 4u);
     ssfl_memcpy(&iovp, hdr + 16, 8u);
     ssfl_memcpy(&iovlen, hdr + 24, 8u);
+    ssfl_memcpy(&control, hdr + 32, 8u);
+    ssfl_memcpy(&controllen, hdr + 40, 8u);
     if (iovlen > 64u) return (uint64_t)(int64_t)-EINVAL;
     uint8_t data[4096];
     uint64_t total = 0;
@@ -1082,6 +1170,32 @@ uint64_t ssfl_sendmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
             return (uint64_t)(int64_t)-EFAULT;
         total += iov.iov_len;
     }
+    /* 解析 SCM_RIGHTS 附属 fd：仅识别 SOL_SOCKET/SCM_RIGHTS，其余 cmsg 按无
+     * 附属数据处理。先在调用者 fd 表上取到对象快照与类型，校验可传递。 */
+    bool anc_present = false;
+    ssfl_fd_meta anc_meta;
+    ssfl_memset(&anc_meta, 0, sizeof(anc_meta));
+    if (control && controllen >= kCmsgHdrLen) {
+        uint8_t cmsg[kCmsgSpaceOneFd];
+        uint32_t copy = controllen < kCmsgSpaceOneFd ? (uint32_t)controllen
+                                                    : kCmsgSpaceOneFd;
+        if (!ssfl_copy_from_user(cmsg, control, copy))
+            return (uint64_t)(int64_t)-EFAULT;
+        uint64_t clen = 0;
+        uint32_t level = 0, ctype = 0;
+        ssfl_memcpy(&clen, cmsg + 0, 8u);
+        ssfl_memcpy(&level, cmsg + 8, 4u);
+        ssfl_memcpy(&ctype, cmsg + 12, 4u);
+        if (level == kSolSocket && ctype == kScmRights && clen >= kCmsgHdrLen) {
+            int32_t anc_fd = -1;
+            ssfl_memcpy(&anc_fd, cmsg + 16, 4u);
+            int32_t arc = ssfl_fd_snapshot(anc_fd, &anc_meta);
+            if (arc < 0) return (uint64_t)(int64_t)arc;
+            if (!sock_kind_passable(anc_meta.kind))
+                return (uint64_t)(int64_t)-EINVAL;
+            anc_present = true;
+        }
+    }
     uint8_t dst_raw[kMaxAddrs];
     uint32_t dst_len = 0;
     if (name && namelen) {
@@ -1092,8 +1206,24 @@ uint64_t ssfl_sendmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
     }
     bool nonblock = (m.flags & kLinuxO_NONBLOCK) != 0 ||
                     (flags & kMsgDontwait) != 0;
-    return sock_send_kernel_buf(m.obj_id, data, total, flags,
-                                dst_len ? dst_raw : nullptr, dst_len, nonblock);
+    uint64_t r = sock_send_kernel_buf(m.obj_id, data, total, flags,
+                                      dst_len ? dst_raw : nullptr, dst_len, nonblock);
+    if ((int64_t)r < 0) return r;
+    /* 数据被内核接收后再把附属对象引用挂到对端 socket 的待接收队列。 */
+    if (anc_present) {
+        uint64_t fl = ssfl_lock();
+        int32_t peer = sock_find_peer_locked(m.obj_id);
+        if (peer < 0 || !g_socks[peer].used) {
+            ssfl_unlock(fl);
+            return (uint64_t)(int64_t)-ENOTCONN;
+        }
+        if (!sock_anc_push_locked(&g_socks[peer], &anc_meta)) {
+            ssfl_unlock(fl);
+            return (uint64_t)(int64_t)-EMFILE;
+        }
+        ssfl_unlock(fl);
+    }
+    return r;
 }
 
 uint64_t ssfl_recvmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
@@ -1106,10 +1236,13 @@ uint64_t ssfl_recvmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
     if (!ssfl_copy_from_user(hdr, umsg, sizeof(hdr))) return (uint64_t)(int64_t)-EFAULT;
     uint64_t name = 0, iovp = 0, iovlen = 0;
     uint32_t cap_namelen = 0;
+    uint64_t control = 0, controllen = 0;
     ssfl_memcpy(&name, hdr + 0, 8u);
     ssfl_memcpy(&cap_namelen, hdr + 8, 4u);
     ssfl_memcpy(&iovp, hdr + 16, 8u);
     ssfl_memcpy(&iovlen, hdr + 24, 8u);
+    ssfl_memcpy(&control, hdr + 32, 8u);
+    ssfl_memcpy(&controllen, hdr + 40, 8u);
     if (iovlen > 64u) return (uint64_t)(int64_t)-EINVAL;
     uint8_t data[4096];
     uint8_t src[kMaxAddrs];
@@ -1119,6 +1252,26 @@ uint64_t ssfl_recvmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
     uint64_t got = sock_recv_kernel_buf(m.obj_id, data, sizeof(data), flags,
                                         src, &src_len, nonblock);
     if ((int64_t)got < 0) return got;
+    /* 弹出本端待接收的附属 fd（若有）。队列记录已持有一份引用，此处把该引用
+     * 转移给调用者新建的 fd，不再额外 +1；分配失败则释放这条引用。 */
+    ssfl_fd_meta anc_meta;
+    ssfl_memset(&anc_meta, 0, sizeof(anc_meta));
+    bool have_anc = false;
+    int32_t anc_newfd = -1;
+    if (control && controllen > 0) {
+        uint64_t fl = ssfl_lock();
+        have_anc = sock_anc_pop_locked(&g_socks[m.obj_id], &anc_meta);
+        ssfl_unlock(fl);
+        if (have_anc) {
+            int32_t arc = ssfl_alloc_fd_meta(&anc_meta, anc_meta.flags, &anc_newfd);
+            if (arc < 0) {
+                uint64_t fl = ssfl_lock();
+                ssfl_extra_close(anc_meta.kind, anc_meta.obj_id);
+                ssfl_unlock(fl);
+                return (uint64_t)(int64_t)arc;
+            }
+        }
+    }
     uint32_t out_namelen = 0;
     if (name && cap_namelen && m.kind == SSFL_VK_SOCKET) {
         uint32_t put = cap_namelen < src_len ? cap_namelen : src_len;
@@ -1138,7 +1291,26 @@ uint64_t ssfl_recvmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
         off += n;
         left -= n;
     }
+    uint32_t out_controllen = 0;
+    if (have_anc && control) {
+        if (controllen >= kCmsgSpaceOneFd) {
+            uint8_t cmsg[kCmsgSpaceOneFd];
+            ssfl_memset(cmsg, 0, sizeof(cmsg));
+            uint64_t clen = kCmsgLenOneFd;
+            uint32_t level = kSolSocket;
+            uint32_t ctype = kScmRights;
+            ssfl_memcpy(cmsg + 0, &clen, 8u);
+            ssfl_memcpy(cmsg + 8, &level, 4u);
+            ssfl_memcpy(cmsg + 12, &ctype, 4u);
+            ssfl_memcpy(cmsg + 16, &anc_newfd, 4u);
+            if (!ssfl_copy_to_user(control, cmsg, sizeof(cmsg)))
+                return (uint64_t)(int64_t)-EFAULT;
+            out_controllen = kCmsgSpaceOneFd;
+        }
+        /* 缓冲不足时 fd 已安装，msg_controllen 写 0，避免越界。 */
+    }
     ssfl_memcpy(hdr + 8, &out_namelen, 4u);
+    ssfl_memcpy(hdr + 40, &out_controllen, 4u);
     uint32_t zero = 0;
     ssfl_memcpy(hdr + 48, &zero, 4u);
     (void)ssfl_copy_to_user(umsg, hdr, sizeof(hdr));

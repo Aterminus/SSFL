@@ -5,6 +5,63 @@
 #include <mem/pmm.h>
 
 uint64_t ssfl_munmap_common(uint64_t addr, uint64_t length);
+static void ssfl_unmap_overlap(pagemap_t *pm, uint64_t addr, uint64_t length);
+
+constexpr uint32_t kMemfdLocalMaxPages = 256u; /* kMemfdMaxSize/4096，与 fs_extra 对齐 */
+
+/* memfd mmap：把对象后备的同一批物理帧直接映射进当前地址空间，
+ * 客户端/服务端映射同一批帧，写入对双方实时可见。帧的共享引用由
+ * RefSharedPhys 挂载；munmap/进程退出 CleanPM 经 VMM_SHARED_BIT 走
+ * FreeSharedRegion 递减，对象 close 时释放主人份额。 */
+static uint64_t ssfl_mmap_memfd(pagemap_t *pm, const ssfl_fd_meta *fm,
+                                uint64_t aligned_len, uint64_t pages,
+                                uint64_t offset, bool fixed, uint64_t addr)
+{
+    uint64_t phys[kMemfdLocalMaxPages];
+    uint32_t np = ssfl_memfd_backing_snapshot(fm, (uint32_t)aligned_len, phys);
+    if (np == 0) return (uint64_t)(int64_t)-ENOMEM;
+    uint64_t start_pg = offset >> 12;
+    if (start_pg >= np) return (uint64_t)(int64_t)-EINVAL;
+
+    uint64_t vflags = MM_READ | MM_WRITE | MM_USER;
+    uint64_t sflags = vflags | VMM_SHARED_BIT;
+    uint64_t base;
+    spinlock_lock(&pm->vma_lock);
+    if (fixed) {
+        if ((addr & 4095u) != 0 || addr + aligned_len < addr ||
+            addr + aligned_len > 0x0000800000000000ULL) {
+            spinlock_unlock(&pm->vma_lock);
+            return (uint64_t)(int64_t)-EINVAL;
+        }
+        ssfl_unmap_overlap(pm, addr, aligned_len);
+        base = VMM::VMA::InternalAlloc(pm, pages, sflags, addr);
+    } else {
+        base = VMM::VMA::InternalAlloc(pm, pages, sflags, 0);
+    }
+    if (!base) {
+        spinlock_unlock(&pm->vma_lock);
+        return (uint64_t)(int64_t)-ENOMEM;
+    }
+    spinlock_lock(&pm->pt_lock);
+    for (uint64_t i = 0; i < pages; i++)
+        VMM::Map4K(pm, base + i * 4096u, phys[start_pg + i], vflags);
+    VMM::NewMapping(pm, base, pages, sflags);
+    spinlock_unlock(&pm->pt_lock);
+    spinlock_unlock(&pm->vma_lock);
+
+    for (uint64_t i = 0; i < pages; i++) {
+        if (!RefSharedPhys(phys[start_pg + i])) {
+            for (uint64_t j = 0; j < i; j++)
+                VMM::Unmap(pm, base + j * 4096u);
+            spinlock_lock(&pm->vma_lock);
+            vma_region_t *r = VMM::VMA::FindRegion(pm, base);
+            if (r) VMM::VMA::RemoveRegion(pm, r);
+            spinlock_unlock(&pm->vma_lock);
+            return (uint64_t)(int64_t)-ENOMEM;
+        }
+    }
+    return base;
+}
 
 /* 解除 [addr, addr+length) 内任意重叠的 VMA；调用方保证页对齐。 */
 static void ssfl_unmap_overlap(pagemap_t *pm, uint64_t addr, uint64_t length)
@@ -74,6 +131,9 @@ uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
     if (pages == 0 || pages > (1u << 18)) return (uint64_t)(int64_t)-ENOMEM;
     uint64_t aligned_len = pages * 4096u;
 
+    if (file_map && fm.kind == SSFL_VK_MEMFD)
+        return ssfl_mmap_memfd(pm, &fm, aligned_len, pages, offset, fixed, addr);
+
     uint64_t ret;
     if (fixed) {
         if ((addr & 4095u) != 0 || addr + aligned_len < addr ||
@@ -113,25 +173,6 @@ uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
     }
     if (!file_map) {
         ssfl_zero_user(ret, aligned_len);
-        return ret;
-    }
-    if (fm.kind == SSFL_VK_MEMFD) {
-        uint64_t done = 0;
-        while (done < aligned_len) {
-            uint64_t out = 0;
-            if (!ssfl_memfd_read(&fm, ret + done, aligned_len - done,
-                                 offset + done, true, &out)) {
-                ssfl_munmap_common(ret, aligned_len);
-                return (uint64_t)(int64_t)-EIO;
-            }
-            if ((int64_t)out < 0) {
-                ssfl_munmap_common(ret, aligned_len);
-                return out;
-            }
-            if (out == 0) break;
-            done += out;
-        }
-        if (done < aligned_len) ssfl_zero_user(ret + done, aligned_len - done);
         return ret;
     }
     uint8_t kbuf[4096];

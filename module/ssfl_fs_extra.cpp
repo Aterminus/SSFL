@@ -3,6 +3,7 @@
 /* SSFL 文件系统扩展：旧式 getdents、statfs、mknodat、扩展属性、renameat2、
  * fallocate/copy_file_range/sendfile/splice/tee/vmsplice，以及 memfd。 */
 #include "ssfl_internal.h"
+#include <mem/pmm.h>
 
 namespace {
 
@@ -25,6 +26,7 @@ constexpr int32_t kMaxXattrName = 64;
 constexpr int32_t kMaxXattrValue = 256;
 constexpr int32_t kMaxMemfd = 16;
 constexpr uint32_t kMemfdMaxSize = 1024u * 1024u;
+constexpr uint32_t kMemfdMaxPages = kMemfdMaxSize / 4096u;
 constexpr uint32_t kMFDCloexec = 1u;
 constexpr uint32_t kMFDAllowSealing = 2u;
 constexpr uint32_t kMFDHugeTLB = 4u;
@@ -40,19 +42,29 @@ struct ssfl_xattr_entry {
     uint8_t value[kMaxXattrValue];
 };
 
+/* memfd 以 PPM 物理页为后备：同一 memfd 的多次/跨进程 mmap 映射同一批
+ * 物理帧，写入对所有映射实时可见。phys[p]==0 表示该页尚未分配。
+ * 物理帧引用计数挂在内核共享物理页树（RefSharedPhys/UnrefSharedPhys）：
+ *   - 首次 mmap 注册（count=2：对象主人 1 + 映射 1）；后续 mmap 递增；
+ *   - 对象销毁释放主人份额；映射在 munmap/进程退出 CleanPM 时递减，归零释放。
+ */
 struct ssfl_memfd_obj {
     int32_t used;
     int32_t refs;
     uint32_t flags;
     uint64_t pos;
     uint32_t size;
-    uint32_t cap;
-    uint8_t *data;
+    uint32_t pages;
+    uint64_t phys[kMemfdMaxPages];
     char name[64];
 };
 
 ssfl_xattr_entry g_xattrs[kMaxXattr];
 ssfl_memfd_obj g_memfds[kMaxMemfd];
+
+static inline uint8_t *memfd_kern(const ssfl_memfd_obj *o, uint32_t off);
+static bool memfd_ensure_page_locked(ssfl_memfd_obj *o, uint32_t pg);
+static bool memfd_ensure_bytes_locked(ssfl_memfd_obj *o, uint32_t need);
 
 /* ---- 内核缓冲区的跨 fd 读写，不经过用户地址拷贝 ---- */
 bool is_ext_kind(uint8_t k)
@@ -178,7 +190,10 @@ int64_t k_read_fd(const ssfl_fd_meta *m, uint8_t *buf, uint64_t n,
         }
         uint64_t take = o->size - pos;
         if (take > n) take = n;
-        ssfl_memcpy(buf, o->data + pos, take);
+        if (!memfd_ensure_page_locked(o, (uint32_t)(pos >> 12))) {
+            ssfl_unlock(fl); return -ENOMEM;
+        }
+        ssfl_memcpy(buf, memfd_kern(o, (uint32_t)pos), take);
         if (!use_off) o->pos = pos + take;
         ssfl_unlock(fl);
         return (int64_t)take;
@@ -249,23 +264,11 @@ int64_t k_write_fd(const ssfl_fd_meta *m, const uint8_t *buf, uint64_t n,
             ssfl_unlock(fl);
             return -EFBIG;
         }
-        if (pos + n > o->cap) {
-            uint32_t ncap = o->cap ? o->cap : 256u;
-            uint32_t need = (uint32_t)(pos + n);
-            while (ncap < need) {
-                if (ncap > kMemfdMaxSize / 2u) { ncap = kMemfdMaxSize; break; }
-                ncap *= 2u;
-            }
-            if (ncap > kMemfdMaxSize) ncap = kMemfdMaxSize;
-            uint8_t *nb = (uint8_t *)kmalloc(ncap);
-            if (!nb) { ssfl_unlock(fl); return -ENOMEM; }
-            ssfl_memset(nb, 0, ncap);
-            if (o->data && o->size) ssfl_memcpy(nb, o->data, o->size);
-            if (o->data) kfree(o->data);
-            o->data = nb;
-            o->cap = ncap;
+        if (!memfd_ensure_bytes_locked(o, (uint32_t)(pos + n))) {
+            ssfl_unlock(fl);
+            return -ENOMEM;
         }
-        ssfl_memcpy(o->data + pos, buf, n);
+        ssfl_memcpy(memfd_kern(o, (uint32_t)pos), buf, n);
         if (pos + n > o->size) o->size = (uint32_t)(pos + n);
         if (!use_off) o->pos = pos + n;
         ssfl_unlock(fl);
@@ -331,12 +334,52 @@ int32_t xattr_alloc_locked()
     return -1;
 }
 
+/* 偏移 off 在内核直接映射区的可读可写指针；调用方须保证 phys[off>>12] 已分配。 */
+static inline uint8_t *memfd_kern(const ssfl_memfd_obj *o, uint32_t off)
+{
+    uint32_t pg = off >> 12;
+    return (uint8_t *)(o->phys[pg] + hhdm_offset) + (off & 4095u);
+}
+
+/* 确保第 pg 页已分配并清零；调用方持锁。失败返回 false。 */
+static bool memfd_ensure_page_locked(ssfl_memfd_obj *o, uint32_t pg)
+{
+    if (pg >= kMemfdMaxPages) return false;
+    if (o->phys[pg]) return true;
+    void *frame = PMM::Request();
+    if (!frame) return false;
+    ssfl_memset((void *)((uint64_t)frame + hhdm_offset), 0, 4096u);
+    o->phys[pg] = (uint64_t)frame;
+    if (pg + 1u > o->pages) o->pages = pg + 1u;
+    return true;
+}
+
+/* 确保覆盖 need 字节所需页面全部存在；调用方持锁。失败返回 false。 */
+static bool memfd_ensure_bytes_locked(ssfl_memfd_obj *o, uint32_t need)
+{
+    if (need > kMemfdMaxSize) return false;
+    uint32_t np = (need + 4095u) >> 12;
+    for (uint32_t i = 0; i < np; i++)
+        if (!memfd_ensure_page_locked(o, i)) return false;
+    return true;
+}
+
 void memfd_zero_locked(ssfl_memfd_obj *o, uint64_t start, uint64_t len)
 {
-    if (!o->data || start >= o->size) return;
+    if (start >= o->size) return;
     uint64_t end = start + len;
     if (end < start || end > o->size) end = o->size;
-    if (end > start) ssfl_memset(o->data + start, 0, (size_t)(end - start));
+    if (end <= start) return;
+    uint64_t off = start;
+    while (off < end) {
+        uint32_t pg = off >> 12;
+        uint32_t pg_end = (uint32_t)((off + 4095u) & ~4095ULL);
+        if (pg_end > end) pg_end = end;
+        if (!memfd_ensure_page_locked(o, pg)) return;
+        uint32_t n = (uint32_t)(pg_end - off);
+        ssfl_memset(memfd_kern(o, (uint32_t)off), 0, n);
+        off = pg_end;
+    }
 }
 
 } // namespace
@@ -724,23 +767,12 @@ uint64_t ssfl_fallocate_common(uint64_t fd, uint64_t mode, uint64_t off,
         }
         if (!(mode & kFallKeepSize) && end > o->size) {
             uint32_t need = (uint32_t)end;
-            if (need > o->cap) {
-                uint32_t ncap = o->cap ? o->cap : 256u;
-                while (ncap < need) {
-                    if (ncap > kMemfdMaxSize / 2u) { ncap = kMemfdMaxSize; break; }
-                    ncap *= 2u;
-                }
-                if (ncap > kMemfdMaxSize) ncap = kMemfdMaxSize;
-                uint8_t *nb = (uint8_t *)kmalloc(ncap);
-                if (!nb) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENOMEM; }
-                ssfl_memset(nb, 0, ncap);
-                if (o->data && o->size) ssfl_memcpy(nb, o->data, o->size);
-                if (o->data) kfree(o->data);
-                o->data = nb;
-                o->cap = ncap;
+            if (!memfd_ensure_bytes_locked(o, need)) {
+                ssfl_unlock(fl);
+                return (uint64_t)(int64_t)-ENOMEM;
             }
-            if (o->data && need > o->size)
-                ssfl_memset(o->data + o->size, 0, (size_t)(need - o->size));
+            if (need > o->size)
+                memfd_zero_locked(o, o->size, need - o->size);
             o->size = need;
         }
         ssfl_unlock(fl);
@@ -1137,7 +1169,10 @@ bool ssfl_memfd_read(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
         }
         uint64_t n = o->size - pos;
         if (n > chunk) n = chunk;
-        ssfl_memcpy(tmp, o->data + pos, (size_t)n);
+        if (!memfd_ensure_page_locked(o, (uint32_t)(pos >> 12))) {
+            ssfl_unlock(fl); *out = (uint64_t)(int64_t)-ENOMEM; return true;
+        }
+        ssfl_memcpy(tmp, memfd_kern(o, (uint32_t)pos), (size_t)n);
         if (!has_offset) o->pos = pos + n;
         ssfl_unlock(fl);
         if (!ssfl_copy_to_user(ubuf + done, tmp, n)) {
@@ -1149,6 +1184,25 @@ bool ssfl_memfd_read(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
     }
     *out = done;
     return true;
+}
+
+uint32_t ssfl_memfd_backing_snapshot(const ssfl_fd_meta *m, uint32_t want_bytes,
+                                     uint64_t *phys_out)
+{
+    if (!m || m->obj_id < 0 || m->obj_id >= kMaxMemfd || !phys_out) return 0;
+    uint64_t fl = ssfl_lock();
+    ssfl_memfd_obj *o = &g_memfds[m->obj_id];
+    if (!o->used) { ssfl_unlock(fl); return 0; }
+    if (want_bytes > kMemfdMaxSize) { ssfl_unlock(fl); return 0; }
+    uint32_t np = (want_bytes + 4095u) >> 12;
+    if (np > kMemfdMaxPages) { ssfl_unlock(fl); return 0; }
+    if (!memfd_ensure_bytes_locked(o, want_bytes)) {
+        ssfl_unlock(fl);
+        return 0;
+    }
+    for (uint32_t i = 0; i < np; i++) phys_out[i] = o->phys[i];
+    ssfl_unlock(fl);
+    return np;
 }
 
 bool ssfl_memfd_write(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
@@ -1176,27 +1230,12 @@ bool ssfl_memfd_write(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count,
             *out = done > 0 ? done : (uint64_t)(int64_t)-EFBIG;
             return true;
         }
-        if (pos + chunk > o->cap) {
-            uint32_t ncap = o->cap ? o->cap : 256u;
-            uint32_t need = (uint32_t)(pos + chunk);
-            while (ncap < need) {
-                if (ncap > kMemfdMaxSize / 2u) { ncap = kMemfdMaxSize; break; }
-                ncap *= 2u;
-            }
-            if (ncap > kMemfdMaxSize) ncap = kMemfdMaxSize;
-            uint8_t *nb = (uint8_t *)kmalloc(ncap);
-            if (!nb) {
-                ssfl_unlock(fl);
-                *out = done > 0 ? done : (uint64_t)(int64_t)-ENOMEM;
-                return true;
-            }
-            ssfl_memset(nb, 0, ncap);
-            if (o->data && o->size) ssfl_memcpy(nb, o->data, o->size);
-            if (o->data) kfree(o->data);
-            o->data = nb;
-            o->cap = ncap;
+        if (!memfd_ensure_bytes_locked(o, (uint32_t)(pos + chunk))) {
+            ssfl_unlock(fl);
+            *out = done > 0 ? done : (uint64_t)(int64_t)-ENOMEM;
+            return true;
         }
-        ssfl_memcpy(o->data + pos, tmp, (size_t)chunk);
+        ssfl_memcpy(memfd_kern(o, (uint32_t)pos), tmp, (size_t)chunk);
         if (pos + chunk > o->size) o->size = (uint32_t)(pos + chunk);
         if (!has_offset) o->pos = pos + chunk;
         ssfl_unlock(fl);
@@ -1255,25 +1294,14 @@ bool ssfl_memfd_truncate(const ssfl_fd_meta *m, int64_t len, uint64_t *rc)
     ssfl_memfd_obj *o = &g_memfds[m->obj_id];
     if (!o->used) { ssfl_unlock(fl); *rc = (uint64_t)(int64_t)-EBADF; return true; }
     uint32_t need = (uint32_t)len;
-    if (need > o->cap) {
-        uint32_t ncap = o->cap ? o->cap : 256u;
-        while (ncap < need) {
-            if (ncap > kMemfdMaxSize / 2u) { ncap = kMemfdMaxSize; break; }
-            ncap *= 2u;
+    if (need > o->size) {
+        if (!memfd_ensure_bytes_locked(o, need)) {
+            ssfl_unlock(fl); *rc = (uint64_t)(int64_t)-ENOMEM; return true;
         }
-        if (ncap > kMemfdMaxSize) ncap = kMemfdMaxSize;
-        uint8_t *nb = (uint8_t *)kmalloc(ncap);
-        if (!nb) { ssfl_unlock(fl); *rc = (uint64_t)(int64_t)-ENOMEM; return true; }
-        ssfl_memset(nb, 0, ncap);
-        if (o->data && o->size) ssfl_memcpy(nb, o->data, o->size);
-        if (o->data) kfree(o->data);
-        o->data = nb;
-        o->cap = ncap;
+        memfd_zero_locked(o, o->size, need - o->size);
+    } else if (need < o->size) {
+        memfd_zero_locked(o, need, o->size - need);
     }
-    if (need > o->size && o->data)
-        ssfl_memset(o->data + o->size, 0, (size_t)(need - o->size));
-    else if (need < o->size && o->data)
-        ssfl_memset(o->data + need, 0, (size_t)(o->size - need));
     o->size = need;
     if (o->pos > o->size) o->pos = o->size;
     ssfl_unlock(fl);
@@ -1287,7 +1315,15 @@ void ssfl_memfd_close(int32_t id)
     ssfl_memfd_obj *o = &g_memfds[id];
     if (!o->used) return;
     if (--o->refs > 0) return;
-    if (o->data) kfree(o->data);
+    /* 对象销毁：释放每块物理帧的“主人”份额。仍被其它进程映射时份额保留，
+     * 待最后一个映射在 munmap/进程退出 CleanPM 时递减到零并释放；从未注册
+     * 共享树的帧（未 mmap）由 UnrefSharedPhys 路径直接释放。 */
+    for (uint32_t i = 0; i < o->pages; i++) {
+        if (o->phys[i] != 0u) {
+            UnrefSharedPhys(o->phys[i]);
+            o->phys[i] = 0u;
+        }
+    }
     ssfl_memset(o, 0, sizeof(*o));
 }
 

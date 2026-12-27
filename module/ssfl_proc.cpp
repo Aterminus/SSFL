@@ -895,9 +895,20 @@ uint64_t ssfl_clone_common(uint64_t flags, uint64_t stack,
     return ssfl_fork_impl(frame, stack);
 }
 
-/* 原生行 402：通用外部工具启动入口（tool_id=0 为 GCC 工具链）。
- * 桌面只发通用请求；GCC 的解释器路径、参数与环境变量全部由 SSFL 负责，
- * 主项目无需认识 Linux ABI 或 /mp/linux_ld.so。 */
+/* 原生行 402：通用外部工具启动入口。
+ *  tool_id=0 GCC 工具链；tool_id=1 linuxgui_demo；
+ *  tool_id=2/3 X11/Wayland 服务端；tool_id=4/5 X11/Wayland 客户端。
+ *  桌面只发通用请求；解释器路径、参数与环境变量全部由 SSFL 负责，
+ *  主项目无需认识 Linux ABI 或 /mp/linux_ld.so。 */
+static const char *const kToolExe[6] = {
+    "/mp/gcc",          /* 0 经 ld.so 拉起，exe 记录为 gcc */
+    "/mp/linuxgui_demo",
+    "/mp/x11_server",
+    "/mp/wayland_server",
+    "/mp/x11_demo",
+    "/mp/wayland_demo",
+};
+
 extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
                                            uint64_t a2, uint64_t a3,
                                            uint64_t a4, uint64_t a5,
@@ -905,7 +916,7 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
 {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)frame;
     if (!ssfl_ready()) return (uint64_t)(int64_t)-ENOSYS;
-    if (tool_id != 0u && tool_id != 1u) return (uint64_t)(int64_t)-EINVAL;
+    if (tool_id > 5u) return (uint64_t)(int64_t)-EINVAL;
     proc_t *caller = Schedule::this_proc();
     if (!caller || !caller->pagemap) return (uint64_t)(int64_t)-ESRCH;
 
@@ -915,8 +926,9 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
     const uint64_t u_envp = arena + 0x800u;
     const uint64_t u_ld   = arena + 0x1000u;
     const uint64_t u_arg2 = arena + 0x1040u;
-    const char *prog_path = tool_id == 0u ? "/mp/linux_ld.so" : "/mp/linuxgui_demo";
-    const char *exe_path  = tool_id == 0u ? "/mp/gcc" : "/mp/linuxgui_demo";
+    const bool tool_is_gcc = tool_id == 0u;
+    const char *prog_path = tool_is_gcc ? "/mp/linux_ld.so" : kToolExe[tool_id];
+    const char *exe_path  = kToolExe[tool_id];
     if (!ssfl_copy_to_user(u_ld, prog_path,
                            (uint32_t)ssfl_strlen(prog_path) + 1u)) {
         ssfl_user_arena_free(arena);
@@ -927,7 +939,7 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
     uint32_t argc = 0;
     uint64_t str_cur = arena + 0x1100u;
 
-    if (tool_id == 0u) {
+    if (tool_is_gcc) {
         if (!ssfl_copy_to_user(u_arg2, "/mp/gcc", 8)) {
             ssfl_user_arena_free(arena);
             return (uint64_t)(int64_t)-EFAULT;
@@ -960,10 +972,12 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
         return (uint64_t)(int64_t)-EFAULT;
     }
 
-    uint64_t envp_va[8];
+    uint64_t envp_va[12];
     uint32_t envc = 0;
     static const char *const tool_env[] = {
-        "LD_LIBRARY_PATH=/mp", "HOME=/mp", "PATH=/mp", "TMPDIR=/mp", nullptr
+        "LD_LIBRARY_PATH=/mp", "HOME=/mp", "PATH=/mp", "TMPDIR=/mp",
+        "DISPLAY=:0", "WAYLAND_DISPLAY=wayland-0", "XDG_RUNTIME_DIR=/tmp",
+        nullptr
     };
     for (uint32_t i = 0; tool_env[i]; i++) {
         uint32_t len = (uint32_t)ssfl_strlen(tool_env[i]) + 1u;
