@@ -9,7 +9,7 @@ SSFL 是 SkylineSystem 外挂的 Linux 系统调用兼容层，独立放在这�
 
 ```text
 SSFL/
-├── include/ssfl_linux.h               373 个 Linux 系统调用号常量和调用封装
+├── include/ssfl_linux.h               374 个 Linux 系统调用号常量和调用封装
 ├── module/ssfl_internal.h             模块内部共享声明、进程/描述符状态与各子模块原型
 ├── module/ssfl_core.cpp               模块初始化、eco=1 表注册、原生槽 400/401/402
 ├── module/ssfl_vfs.cpp                虚拟文件地址层、路径解析、基础读写、目录枚举
@@ -21,15 +21,21 @@ SSFL/
 ├── module/ssfl_socket.cpp             AF_UNIX、AF_INET/AF_INET6 环回套接字与 socketpair
 ├── module/ssfl_fs_extra.cpp           xattr、statfs、fallocate、copy_file_range、splice、sendfile
 ├── module/ssfl_misc.cpp               itimer、alarm、adjtimex、sysinfo、rlimit、seccomp、NUMA 占位
-├── module/ssfl_entries.cpp            373 个 Linux 调用号处理入口与路由计数
+├── module/ssfl_entries.cpp            374 个 Linux 调用号处理入口与路由计数
 ├── module/ssfl_syscall_table.cpp      512 项 eco=1 系统调用表
-├── manifest/ssfl_syscalls.tsv         373 行系统调用清单（编号、名称、类别、状态、说明）
+├── manifest/ssfl_syscalls.tsv         374 行系统调用清单（编号、名称、类别、状态、说明）
 ├── tools/ssfl_audit.c                 纯 C11 审计工具，交叉核对清单、头文件、入口与路由表
-├── tests/ssfl_probe.c                 不依赖 libc 的 88 项 eco=1 用户态自检探针
-├── tests/ssfl_probe_ext.h             扩展探针：信号、定时器、IPC、套接字、inotify 等
+├── tests/ssfl_probe.c                 不依赖 libc 的 eco=1 用户态自检探针（90 处 check 断言）
+├── tests/ssfl_probe_ext.h             扩展探针：信号、定时器、IPC、套接字、inotify 等（29 处 check，27 个唯一名分组）
+├── tests/run_probe_checks.sh          宿主侧探针静态构建 + ELF 检查脚本（镜像 CI probe job）
 ├── tests/gcc_compile_launcher.c       原生宿主：驱动真实 GCC 编译并验收产物
 ├── tests/tool402_launcher.c           原生宿主：经槽 402 启动 GCC 工具链并验收产物
 ├── tests/gcc_hello.c                  真实 GCC 编译用的无 libc 测试源码
+├── gui/skygui_client.c/.h              纯 C 无 libc 图形 SDK（调用号 335 窗口/提交/轮询/销毁）
+├── gui/linux_gui_demo.c                既有 skygui 演示程序（静态 ET_EXEC）
+├── gui/x11/                            X11 Core 协议子集：x11_server / x11_demo
+├── gui/wayland/                        Wayland wire 子集：wayland_server / wayland_demo
+├── gui/Makefile                        四个协议 ELF + 演示程序的无 libc 静态构建
 ├── Makefile
 └── LICENSE
 ```
@@ -43,10 +49,10 @@ make
 make check
 ```
 
-产物是 `../kernel/bin-x86_64/modules/ssfl_linux.ko`。`make check` 做两件事：检查 `.ko` 的分配段重定位，只允许 `R_X86_64_64`、`R_X86_64_PC32`、`R_X86_64_PLT32`、`R_X86_64_32`、`R_X86_64_32S`；编译并运行 `tools/ssfl_audit.c`，核对公开头的 373 个 `SSFL_NR_*`、入口文件的 373 个 `SSFL_ENTRY`、eco 路由表的 373 个非空项和 `manifest/ssfl_syscalls.tsv` 中的 373 行是否逐项一致。审计还检查所有非废弃入口不返回 `-ENOSYS`、19 个废弃入口只返回 `-ENOSYS`，并把 `g_supported_count` 固定为 354。成功输出：
+产物是 `../kernel/bin-x86_64/modules/ssfl_linux.ko`。`make check` 做两件事：检查 `.ko` 的分配段重定位，只允许 `R_X86_64_64`、`R_X86_64_PC32`、`R_X86_64_PLT32`、`R_X86_64_32`、`R_X86_64_32S`；编译并运行 `tools/ssfl_audit.c`，核对公开头的 374 个 `SSFL_NR_*`、入口文件的 374 个 `SSFL_ENTRY`、eco 路由表的 374 个非空项和 `manifest/ssfl_syscalls.tsv` 中的 374 行是否逐项一致。审计还检查所有非废弃入口不返回 `-ENOSYS`、19 个废弃入口只返回 `-ENOSYS`，并把 `g_supported_count` 固定为 355（完整 277 + 受限 61 + 简化 17）。成功输出：
 
 ```text
-[OK] SSFL 系统调用审计通过：373 个入口（完整 276，受限 61，简化 17，废弃 19）
+[OK] SSFL 系统调用审计通过：374 个入口（完整 277，受限 61，简化 17，废弃 19）
 ```
 
 主仓库的 `make kernel` 会在 `SSFL/Makefile` 存在时顺带执行这里的构建；干净检出没有 `SSFL/` 目录时自动跳过。`modules-saf` 打包时会把 `kernel/bin-x86_64/modules/*.ko` 全部收进 `modules.saf`。
@@ -61,6 +67,10 @@ make check
 
 模块 `ssfl_linux.ko` 的构建与重定位检查、`gui/` 静态 ELF（依赖 `graphic/skygui_abi.h`）和 QEMU 实机探针需要 SkylineSystem 的内核头文件、lib 头与完整镜像，属于主仓库构建/验证环节（主仓库 `make kernel` 会顺带构建 SSFL 模块），不在本仓库独立 CI 内执行；QEMU 探针按「验证」一节手动执行。
 
+### 图形协议栈（X11 / Wayland）
+
+`gui/` 下除既有 skygui 演示程序外，另有四个无 libc 静态 ELF，均由槽 402 `tool_id=2..5` 直接 `sys_load` 拉起（不套 `linux_ld.so`）：`x11_server`、`x11_demo`、`wayland_server`、`wayland_demo`。服务端监听标准 `AF_UNIX` 套接字（`/tmp/.X11-unix/X0`、`/tmp/wayland-0`），完成标准线协议握手后经调用号 335 建窗合成；客户端握手、建窗、绘制并响应输入，连接失败自行重试。构建口径与探针一致（`-nostdlib -static -no-pie -ffreestanding`，入口 `_start`，无动态依赖），源文件缺失时对应目标跳过不打断构建。主仓库 `res/scripts/pack_linux_protocols.sh` 用 e2tools 增量把四个 ELF 写入 `disk.img` 根目录（`/mp/<name>`）；无头冒烟门禁为 `res/scripts/test/linux_gui_protocol_smoke.ps1`（`-HostOnly` 只跑宿主侧镜像条目、ABI 布局与打包 dry-run 检查）。
+
 ## 二维全局系统调用表
 
 内核在 `syscall_registry.cpp` 里维护 `g_eco_syscall_table[KMOD_ECO_MAX][KMOD_ECO_SYSCALL_MAX]`，16 行 eco、每行 512 个槽，行号就是进程描述符里的 `eco`。所有系统调用从 `syscall_handler` 进入 `KmodEcoDispatch(eco, frame)` 后按 `frame->rax` 查表，没有第二条分发路径。
@@ -69,16 +79,16 @@ make check
 - `eco=1` 是 Linux 兼容行，SSFL 在模块 init 阶段通过 `KmodEcoRegisterTable(1, "kernel.ssfl.linux", g_ssfl_eco_table, 512)` 整行注册。注册时校验模块具备 `KMOD_CAP_SYSCALL_IMPL`、条目数在 1 到 512 之间且至少有一个非空表项，并记录整行所有者。其他模块已经占用的行不能重复注册，同一模块可以整行重注册覆盖旧内容。
 - 非 0 行的表项调用前检查行所有者和模块状态，并在模块 epoch 内执行；空槽或越界号返回 `-ENOSYS`。模块卸载或撤销导出时，治理层清空它名下的整行。
 
-SSFL 不占动态直连槽，也没有 511 网关或 `rbx` 转存调用号的约定。`ssfl_entries.cpp` 按 Linux x86_64 调用号生成 373 个 `ssfl_eco_entry_<号>` 入口，`ssfl_syscall_table.cpp` 把它们填进 512 项的 `g_ssfl_eco_table`，0 到 334 的有效号与 424 到 461 的有效号都在同一行里按列直查。模块启动日志为：
+SSFL 不占动态直连槽，也没有 511 网关或 `rbx` 转存调用号的约定。`ssfl_entries.cpp` 按 Linux x86_64 调用号生成 374 个 `ssfl_eco_entry_<号>` 入口，`ssfl_syscall_table.cpp` 把它们填进 512 项的 `g_ssfl_eco_table`，0 到 334 的有效号与 424 到 461 的有效号都在同一行里按列直查。模块启动日志为：
 
 ```text
-[kmod] eco[1] table <- kernel.ssfl.linux (373/512)
-[ssfl] kernel.ssfl.linux ready: eco=1 table=512 entries=373 implemented=354
+[kmod] eco[1] table <- kernel.ssfl.linux (374/512)
+[ssfl] kernel.ssfl.linux ready: eco=1 table=512 entries=374 implemented=355
 ```
 
-`entries=373` 是表行里的非空项数。`implemented=354` 是其中能进入实际处理逻辑的调用号数量，按清单分为完整 276 项、简化 17 项、受限 61 项；剩余 19 项是 Linux 本身已经废弃或在 x86_64 上不存在的调用，只返回 `-ENOSYS`：`uselib`、`sysfs`、`_sysctl`、`create_module`、`get_kernel_syms`、`query_module`、`nfsservctl`、`getpmsg`、`putpmsg`、`afs_syscall`、`tuxcall`、`security`、`set_thread_area`、`get_thread_area`、`lookup_dcookie`、`epoll_ctl_old`、`epoll_wait_old`、`remap_file_pages`、`vserver`。未定义的 Linux 编号在表里是 `nullptr`。
+`entries=374` 是表行里的非空项数。`implemented=355` 是其中能进入实际处理逻辑的调用号数量，按清单分为完整 277 项、受限 61 项、简化 17 项；剩余 19 项是 Linux 本身已经废弃或在 x86_64 上不存在的调用，只返回 `-ENOSYS`：`uselib`、`sysfs`、`_sysctl`、`create_module`、`get_kernel_syms`、`query_module`、`nfsservctl`、`getpmsg`、`putpmsg`、`afs_syscall`、`tuxcall`、`security`、`set_thread_area`、`get_thread_area`、`lookup_dcookie`、`epoll_ctl_old`、`epoll_wait_old`、`remap_file_pages`、`vserver`。未定义的 Linux 编号在表里是 `nullptr`。
 
-`include/ssfl_linux.h` 给出 373 个 `SSFL_NR_*` 常量，以及 `ssfl_linux_call(nr, a0..a5)` 和 `ssfl_linux_direct(nr, a0..a5)` 两个内联封装；两者在 eco=1 下都按 Linux 寄存器约定发 `syscall`，由内核按 `rax` 查第 1 行。`ssfl_eco_get()` 和 `ssfl_eco_set()` 只能在进程还是 eco=0 时调用。
+`include/ssfl_linux.h` 给出 374 个 `SSFL_NR_*` 常量，以及 `ssfl_linux_call(nr, a0..a5)` 和 `ssfl_linux_direct(nr, a0..a5)` 两个内联封装；两者在 eco=1 下都按 Linux 寄存器约定发 `syscall`，由内核按 `rax` 查第 1 行。`ssfl_eco_get()` 和 `ssfl_eco_set()` 只能在进程还是 eco=0 时调用。
 
 `SYSCALL_ECO` 是固定槽 33：`a0=0` 查询当前 eco，`a0=1, a1=eco` 设置，`a0=2, a1=eco` 查询目标行是否已注册。目标未注册返回 `-ENOSYS`。`fork` 和 `sys_load` 创建的新进程继承父进程的 `eco`。切到 eco=1 后 33 号按 Linux 的 `dup2` 解释，当前没有切回 0 的入口。
 
@@ -105,6 +115,17 @@ SSFL 不占动态直连槽，也没有 511 网关或 `rbx` 转存调用号的约
 - **内存与调度杂项**：`mmap`、`munmap`、`mremap`、`mprotect`、`brk`、`msync`、`mincore`、`madvise`、`mlock`、`munlock`、`mlockall`、`munlockall`、`mlock2`、`process_vm_readv`、`process_vm_writev`、`process_madvise`、`process_mrelease`、`userfaultfd`、`pkey_mprotect`、`pkey_alloc`、`pkey_free`、`membarrier`、`rseq`、`map_shadow_stack`、`cachestat`、`kcmp`。匿名映射用 `VMM::Alloc` 加 VMA 登记实现；文件映射把文件内容预读进匿名页；`brk` 第一次调用分配 2048 页（8 MiB）堆场。`sched_yield`、`sched_getaffinity`、`sched_setaffinity`、`sched_getparam`、`sched_setparam`、`sched_getscheduler`、`sched_setscheduler`、`sched_get_priority_max`、`sched_get_priority_min`、`sched_rr_get_interval`、`sched_setattr`、`sched_getattr`、`getrlimit`、`setrlimit`、`prlimit64`、`prctl`、`arch_prctl`、`personality`、`setpriority`、`getpriority`、`umask`、`futex`、`futex_waitv`、`futex_wake`、`futex_wait`、`futex_requeue`、`ioprio_set`、`ioprio_get`、`getcpu`、`getrusage`、`times`、`uname`、`sysinfo`、`getrandom` 都有对应分支。`arch_prctl` 支持读写 `FS_BASE`，会同时更新 MSR 和线程的 `fs` 字段。
 - **网络**：`socket`、`socketpair`、`bind`、`connect`、`listen`、`accept`、`accept4`、`sendto`、`recvfrom`、`sendmsg`、`recvmsg`、`sendmmsg`、`recvmmsg`、`shutdown`、`getsockname`、`getpeername`、`setsockopt`、`getsockopt` 已接入。AF_UNIX 流式与数据报、socketpair 完整可用；AF_INET/AF_INET6 支持环回地址的绑定、连接、监听、接受和收发；非环回外部地址返回 `-ENETUNREACH`。
 - **权限与内核子系统边界**：`mount`、`umount2`、`swapon`、`swapoff`、`reboot`、`sethostname` 之外的系统管理调用、`ptrace`、模块加载、`kexec`、`bpf`、`perf_event_open`、`fanotify` 等在没有相应内核能力的路径上返回 `-EPERM`；`io_uring`、AIO、`seccomp` 过滤安装、`unshare`、`setns`、`userfaultfd`、`landlock`、`open_by_handle_at`、`name_to_handle_at`、`mount_setattr`、`statmount`、`listmount`、LSM 属性调用等返回 `-EOPNOTSUPP`；这些状态在清单里标为“受限”或“简化”，可与“完整”分开统计。
+
+### 受限 / 简化审阅口径（2026-12-29）
+
+本轮对清单中受限与简化条目逐项核对，能落地真实语义的做参数与边界校验，缺后端的子系统返回诚实错误码，不伪造成功：
+
+- **套接字选项**：`setsockopt`/`getsockopt` 仅对 `SO_REUSEADDR`、`SO_REUSEPORT`、`SO_RCVTIMEO`、`SO_SNDTIMEO` 校验并生效（超时项校验 `len==16`、sec/usec 非负且 `usec<1e6`）；其余选项接收后不生效，未知 opt 返回 `-ENOPROTOOPT`，`SO_ERROR` 恒为 0。
+- **epoll / poll**：`epoll_wait`/`epoll_ctl`/`epoll_pwait`/`epoll_pwait2` 为水平触发，`EPOLLET` 边沿触发位仅存储、未做边沿去重；`ppoll`/`pselect6` 的信号掩码参数当前忽略；`poll`/`select` 超时、`POLLNVAL` 与就绪路径已覆盖。
+- **memfd**：`memfd_create` 的 `MFD_CLOEXEC` 生效，`MFD_ALLOW_SEALING` 与 fcntl seals 未实现；`memfd_secret` 固定返回 `-EOPNOTSUPP`。
+- **冲刷族**：`fsync`/`fdatasync`/`sync`/`syncfs` 只校验描述符为真实文件（虚拟描述符返回 `-EINVAL`），当前内核没有页缓存与写回后端，因此作为诚实空操作返回 0，不承诺数据已落盘。
+- **安全与调度**：`seccomp` 过滤安装返回 `-EOPNOTSUPP`；`ioprio_set`/`ioprio_get` 在进程本地保存 ioprio 值，不接内核调度器。
+- **已知未覆盖**：`EPOLLET` 边沿去重、memfd seals、ppoll/pselect6 信号掩码透传、`ECONNREFUSED`/`EPIPE` 连接拒绝路径，以及 SCM_CREDENTIALS、抽象套接字等，见 `tests/transfer_hardening_report.md` §6。
 
 ## 真实 Linux GCC
 
@@ -150,17 +171,19 @@ e2rm /tmp/ssfl_disk.img hw.elf
 e2cp /tmp/ssfl_probe /tmp/ssfl_disk.img:/hw.elf
 ```
 
-然后用这份磁盘启动 QEMU，串口日志里应当看到：
+然后用这份磁盘启动 QEMU，串口日志预期（待访客内核实机回归核对，本轮尚未在 QEMU 内跑探针）：
 
 ```text
-[kmod] eco[1] table <- kernel.ssfl.linux (373/512)
-[ssfl] kernel.ssfl.linux ready: eco=1 table=512 entries=373 implemented=354
+[kmod] eco[1] table <- kernel.ssfl.linux (374/512)
+[ssfl] kernel.ssfl.linux ready: eco=1 table=512 entries=374 implemented=355
 [kmod] boot load: 44 requested, 44 ready, 0 failed
-[ssfl] PROBE_SUMMARY passed=88
+[ssfl] PROBE_SUMMARY passed=<源码断言数，以实跑为准>
 [ssfl] PROBE_FAILED=0
 [ssfl] PROBE_PASS
 ```
 
-探针共 88 项。前 68 项覆盖身份与时间调用、`arch_prctl` 的 FS 基址读写、匿名映射与堆伸缩、文件打开读写与真实 `stat` 元数据、新建文件写读回环、目录枚举和 64 字节小缓冲续读、`chdir` 与 `getcwd`、建目录、文件描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 和唤醒路径、串口标准输出、虚拟文件地址层的 `/`、`/dev`、`/tmp`、`/proc/self/fd`、`/proc/self/cwd`、`readlink`、`lstat` 与 `stat` 的链接跟随差异、虚拟目录小缓冲续读和命名空间外路径拒绝，以及 `statx`、`openat2`、`pipe2` 非阻塞读写与排空后 EOF、`fork` 继承管道并回收退出事件、`truncate`/`chmod`/`chown`/`utimensat`、硬链接共享 inode、符号链接创建与 `readlink`、`rename`/`unlink`/`rmdir`、越过 EOF 的 `lseek` 与随后 `pread64` 的位置校验、`mremap`、文件 `mmap` 和 eco 路由。后 20 项覆盖 `rt_sigaction` 处理函数与 `rt_sigreturn`、`sigprocmask`/`rt_sigpending`、`signalfd4`、`eventfd2`、`timerfd` 单次定时、`epoll` 配合 `eventfd`、`poll`/`ppoll`/`select`、`inotify` 创建/修改/删除事件、Unix `socketpair` 的 `sendmsg`/`recvmsg`/`shutdown`、IPv4 环回 TCP、SysV 共享内存/信号量/消息队列、POSIX 消息队列、`memfd` 读写与截断、扩展属性读写列举删除、`statfs`、`fallocate`/`copy_file_range`、`close_range`/`pidfd_open`/`get_robust_list`、`itimer`/`alarm`/`adjtimex`/`sysinfo`。实机日志里没有 `STALL WATCHDOG`，也没有 `Yield under spinlock`。
+探针源码共 **119 处 `check()` 断言**：`tests/ssfl_probe.c` 90 处、`tests/ssfl_probe_ext.h` 29 处；ext 头含 27 个唯一名分组。本轮新增 7 个唯一名用例（每个含失败回退同名 check）：`scm_rights_multi_fd`、`scm_rights_msg_ctrunc`、`memfd_mmap_lifecycle`、`tcp_multi_client_poll_timeout`、`eventfd_semaphore_drain`、`timerfd_periodic_two_reads`、`epoll_multi_fd_exist_mod`。覆盖范围：身份与时间调用、`arch_prctl` FS 基址读写、匿名映射与堆伸缩、文件打开读写与真实 `stat` 元数据、新建文件写读回环、目录枚举与小缓冲续读、`chdir`/`getcwd`、建目录、描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 与唤醒路径、串口标准输出、虚拟文件地址层 `/`、`/dev`、`/tmp`、`/proc/self/fd`、`/proc/self/cwd`、`readlink`、`lstat`/`stat` 链接跟随差异、命名空间外路径拒绝，以及 `statx`、`openat2`、`pipe2`、`fork` 继承管道并回收退出事件、`truncate`/`chmod`/`chown`/`utimensat`、硬链接、符号链接、`rename`/`unlink`/`rmdir`、越过 EOF 的 `lseek` 与 `pread64`、`mremap`、文件 `mmap`、eco 路由；扩展部分覆盖 `rt_sigaction`/`rt_sigreturn`、`sigprocmask`/`rt_sigpending`、`signalfd4`、`eventfd2`、`timerfd`、`epoll` 配合 `eventfd`、`poll`/`ppoll`/`select`、`inotify`、Unix `socketpair` 与 SCM_RIGHTS 多 fd/截断、IPv4 环回 TCP 多客户端、SysV 共享内存/信号量/消息队列、POSIX 消息队列、`memfd` 读写截断与 mmap 生命周期、扩展属性、`statfs`、`fallocate`/`copy_file_range`、`close_range`/`pidfd_open`/`get_robust_list`、`itimer`/`alarm`/`adjtimex`/`sysinfo`。
+
+**已测 / 未测口径**：本轮在 WSL Ubuntu-24.04 上用 `tests/run_probe_checks.sh` 完成宿主侧静态编译并通过 ELF 检查（`Type: EXEC`、无 `PT_INTERP`、无 `NEEDED`）；模块 `make` 与 `tools/ssfl_audit.c` 清单审计退出码 0。**访客内核内的探针尚未在 QEMU 实机回归**，因此上表 `PROBE_SUMMARY passed=`、`PROBE_PASS` 与“无 `STALL WATCHDOG`/`Yield under spinlock`”的结论需待主仓库 QEMU 镜像流程跑完后回填，本轮不预先声称实机通过。
 
 不带探针的正常启动里，模块计数从原来的 43 个变成 44 个，`qemu_smoke.sh` 同时接受 43 和 44 两种启动模块数，干净检出的 CI 仍走 43。

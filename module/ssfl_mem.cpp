@@ -17,6 +17,12 @@ static uint64_t ssfl_mmap_memfd(pagemap_t *pm, const ssfl_fd_meta *fm,
                                 uint64_t aligned_len, uint64_t pages,
                                 uint64_t offset, bool fixed, uint64_t addr)
 {
+    ssfl_stat st;
+    if (!ssfl_memfd_stat(fm, &st)) return (uint64_t)(int64_t)-EBADF;
+    uint64_t size = (uint64_t)st.st_size;
+    if (offset >= size || offset + aligned_len < offset ||
+        offset + aligned_len > size)
+        return (uint64_t)(int64_t)-EINVAL;
     uint64_t phys[kMemfdLocalMaxPages];
     uint32_t np = ssfl_memfd_backing_snapshot(fm, (uint32_t)aligned_len, phys);
     if (np == 0) return (uint64_t)(int64_t)-ENOMEM;
@@ -111,7 +117,8 @@ uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
     (void)prot;
     if (length == 0) return (uint64_t)(int64_t)-EINVAL;
     bool fixed = (flags & kMapFixed) != 0;
-    if ((offset & 4095u) != 0) return (uint64_t)(int64_t)-EINVAL;
+    if ((offset & 4095u) != 0 || offset + length < offset)
+        return (uint64_t)(int64_t)-EINVAL;
 
     ssfl_fd_meta fm;
     bool file_map = !(flags & kMapAnonymous);
@@ -285,6 +292,7 @@ uint64_t ssfl_mprotect_common(uint64_t addr, uint64_t len, uint64_t prot)
     (void)prot;
     if (len == 0) return 0;
     if (addr & 4095u) return (uint64_t)(int64_t)-EINVAL;
+    if (addr + len < addr) return (uint64_t)(int64_t)-EINVAL;
     pagemap_t *pm = ssfl_pagemap();
     if (!pm) return (uint64_t)(int64_t)-EFAULT;
     spinlock_lock(&pm->vma_lock);

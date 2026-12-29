@@ -391,6 +391,7 @@ uint64_t timerfd_settime_impl(uint64_t fd, uint64_t flags, uint64_t newv,
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.kind != SSFL_VK_TIMERFD) return (uint64_t)(int64_t)-EINVAL;
     if (m.obj_id < 0 || m.obj_id >= kMaxTimerfd) return (uint64_t)(int64_t)-EBADF;
+    if (!newv) return (uint64_t)(int64_t)-EFAULT;
     ssfl_timespec itv[2];
     if (!ssfl_copy_from_user(itv, newv, sizeof(itv)))
         return (uint64_t)(int64_t)-EFAULT;
@@ -438,6 +439,7 @@ uint64_t timerfd_gettime_impl(uint64_t fd, uint64_t cur)
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.kind != SSFL_VK_TIMERFD) return (uint64_t)(int64_t)-EINVAL;
     if (m.obj_id < 0 || m.obj_id >= kMaxTimerfd) return (uint64_t)(int64_t)-EBADF;
+    if (!cur) return (uint64_t)(int64_t)-EFAULT;
     uint64_t fl = ssfl_lock();
     ssfl_timerfd_obj *o = &g_timerfds[m.obj_id];
     if (!o->used) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EBADF; }
@@ -503,16 +505,15 @@ uint64_t epoll_ctl_impl(uint64_t epfd, uint64_t op, uint64_t fd, uint64_t evptr)
     if ((int32_t)epfd == (int32_t)fd) return (uint64_t)(int64_t)-EINVAL;
     if (em.obj_id < 0 || em.obj_id >= kMaxEpoll) return (uint64_t)(int64_t)-EBADF;
     ssfl_fd_meta tm;
-    if (op != kEpollCtlDel) {
-        rc = ssfl_fd_snapshot((int32_t)fd, &tm);
-        if (rc < 0) return (uint64_t)(int64_t)rc;
-        if (tm.kind == SSFL_VK_EPOLL) return (uint64_t)(int64_t)-EINVAL;
-    }
+    rc = ssfl_fd_snapshot((int32_t)fd, &tm);
+    if (rc < 0) return (uint64_t)(int64_t)rc;
+    if (tm.kind == SSFL_VK_EPOLL) return (uint64_t)(int64_t)-EINVAL;
     uint8_t evbuf[12];
     uint32_t events = 0;
     uint64_t data = 0;
     if (op != kEpollCtlDel) {
-        if (!evptr || !ssfl_copy_from_user(evbuf, evptr, sizeof(evbuf)))
+        if (!evptr) return (uint64_t)(int64_t)-EFAULT;
+        if (!ssfl_copy_from_user(evbuf, evptr, sizeof(evbuf)))
             return (uint64_t)(int64_t)-EFAULT;
         ssfl_memcpy(&events, evbuf, 4u);
         ssfl_memcpy(&data, evbuf + 4, 8u);
@@ -550,6 +551,7 @@ uint64_t epoll_wait_impl(uint64_t epfd, uint64_t events, uint64_t max,
                          bool has_sigmask, bool use_timespec)
 {
     if ((int64_t)max <= 0 || max > 1024u) return (uint64_t)(int64_t)-EINVAL;
+    if (!events) return (uint64_t)(int64_t)-EFAULT;
     ssfl_fd_meta em;
     int32_t rc = ssfl_fd_snapshot((int32_t)epfd, &em);
     if (rc < 0) return (uint64_t)(int64_t)rc;

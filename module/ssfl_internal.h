@@ -242,6 +242,7 @@ struct ssfl_proc_state {
     uint64_t set_tid_addr;
     uint64_t robust_head;
     uint32_t robust_len;
+    uint32_t ioprio;              /* 保存的 Linux ioprio（默认 BE 优先级 4） */
     char comm[16];                 /* PR_SET_NAME/PR_GET_NAME 线程名 */
     uint32_t cap_eff, cap_prm, cap_inh, cap_bnd; /* 模块本地能力位 */
     /* 信号：阻塞集、待决集、处置表和挂起信号的 siginfo 备份。 */

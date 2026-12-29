@@ -280,6 +280,7 @@ ssfl_proc_state *ssfl_proc_find_locked(int32_t pid, bool create)
     free_slot->pgid = pid;
     free_slot->sid = pid;
     free_slot->dumpable = 1u;
+    free_slot->ioprio = (2u << 13) | 4u; /* IOPRIO_CLASS_BE，优先级 4 */
     /* 缺省本地 root 凭据；内核 cred 可用时以内核当前身份回填。 */
     free_slot->uid = free_slot->euid = free_slot->suid = free_slot->fsuid = 0u;
     free_slot->gid = free_slot->egid = free_slot->sgid = free_slot->fsgid = 0u;

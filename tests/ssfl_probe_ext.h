@@ -27,6 +27,25 @@ static long e5(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
 {
     return ext_sc(nr, a, b, c, d, e, 0);
 }
+static long e6(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
+               uint64_t e, uint64_t f)
+{
+    return ext_sc(nr, a, b, c, d, e, f);
+}
+static void ext_put_u64(uint8_t *p, uint64_t v)
+{
+    for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+static void ext_put_u32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i));
+}
+static uint32_t ext_get_u32(const uint8_t *p)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) v |= (uint32_t)p[i] << (8 * i);
+    return v;
+}
 
 static volatile long g_sig_hits;
 static volatile long g_sig_last;
@@ -502,5 +521,265 @@ static void probe_extended_tests(void)
               al >= 0 && st == 0 && gt == 0 && cur.it_value.sec >= 1 &&
               cur.it_value.sec <= 5 && at >= 0 && al2 >= 0 && sy == 0 &&
               si.totalram > 0, gt);
+    }
+
+    /* ---- 底层传输加固探针：SCM_RIGHTS 多 fd、memfd 映射生命周期、多客户端
+     * 套接字/超时选项、eventfd 信号量、timerfd 周期、epoll 多 fd。 ---- */
+
+    /* SCM_RIGHTS：一条消息携带 4 个 eventfd，校验 cmsg 长度与 fd 回收。 */
+    {
+        int pair[2] = {-1, -1};
+        long sr = e4(SSFL_NR_socketpair, 1, 1 | 0x800u, 0, (uint64_t)pair);
+        int src[4] = {-1, -1, -1, -1};
+        long sm = -999, rm = -999;
+        int dst[4] = {-1, -1, -1, -1};
+        int xfer_ok = 0;
+        if (sr == 0) {
+            for (int i = 0; i < 4; i++)
+                src[i] = (int)e2(SSFL_NR_eventfd2, (uint64_t)(i + 1), 0x800u);
+            struct linux_iov siov, riov;
+            char sbuf[4] = {'d', 'a', 't', 'a'};
+            char rbuf[8] = {0};
+            siov.base = (uint64_t)sbuf; siov.len = 4;
+            riov.base = (uint64_t)rbuf; riov.len = 4;
+            struct { uint64_t name, namelen, iov, iovlen, control, controllen, flags; } msg;
+            for (int i = 0; i < 7; i++) ((uint64_t *)&msg)[i] = 0;
+            msg.iov = (uint64_t)&siov; msg.iovlen = 1;
+            uint8_t cmsg[64];
+            for (int i = 0; i < 64; i++) cmsg[i] = 0;
+            ext_put_u64(cmsg, 32u);          /* cmsg_len = 16 + 4*4 */
+            ext_put_u32(cmsg + 8, 1u);       /* SOL_SOCKET */
+            ext_put_u32(cmsg + 12, 1u);      /* SCM_RIGHTS */
+            for (int i = 0; i < 4; i++)
+                ext_put_u32(cmsg + 16 + 4 * i, (uint32_t)src[i]);
+            msg.control = (uint64_t)cmsg; msg.controllen = 32;
+            sm = e3(SSFL_NR_sendmsg, (uint64_t)pair[0], (uint64_t)&msg, 0x40u);
+            msg.iov = (uint64_t)&riov; msg.controllen = 64;
+            rm = e3(SSFL_NR_recvmsg, (uint64_t)pair[1], (uint64_t)&msg, 0x40u);
+            if (sm == 4 && rm == 4 && rbuf[0] == 'd' && rbuf[3] == 'a' &&
+                msg.controllen == 32) {
+                for (int i = 0; i < 4; i++)
+                    dst[i] = (int)ext_get_u32(cmsg + 16 + 4 * i);
+                int distinct = 1;
+                for (int i = 0; i < 4 && distinct; i++)
+                    for (int j = i + 1; j < 4; j++)
+                        if (dst[i] == dst[j] || dst[i] < 3) { distinct = 0; break; }
+                xfer_ok = distinct;
+            }
+            /* 非法 fd：cmsg 中 fd=999 应返回 EBADF(-9)。 */
+            struct { uint64_t name, namelen, iov, iovlen, control, controllen, flags; } bmsg;
+            for (int i = 0; i < 7; i++) ((uint64_t *)&bmsg)[i] = 0;
+            bmsg.iov = (uint64_t)&siov; bmsg.iovlen = 1;
+            uint8_t bad[32];
+            for (int i = 0; i < 32; i++) bad[i] = 0;
+            ext_put_u64(bad, 20u);
+            ext_put_u32(bad + 8, 1u); ext_put_u32(bad + 12, 1u);
+            ext_put_u32(bad + 16, 999u);
+            bmsg.control = (uint64_t)bad; bmsg.controllen = 20;
+            long bad_rc = e3(SSFL_NR_sendmsg, (uint64_t)pair[0],
+                             (uint64_t)&bmsg, 0x40u);
+            check("scm_rights_multi_fd", xfer_ok && bad_rc == -9, rm);
+            for (int i = 0; i < 4; i++) {
+                if (dst[i] >= 3) (void)e1(SSFL_NR_close, (uint64_t)dst[i]);
+                if (src[i] >= 3) (void)e1(SSFL_NR_close, (uint64_t)src[i]);
+            }
+            (void)e1(SSFL_NR_close, (uint64_t)pair[0]);
+            (void)e1(SSFL_NR_close, (uint64_t)pair[1]);
+        } else {
+            check("scm_rights_multi_fd", 0, sr);
+        }
+    }
+
+    /* SCM_RIGHTS 控制缓冲截断：fd 已安装，msg_flags 置 MSG_CTRUNC(0x20)。 */
+    {
+        int pair[2] = {-1, -1};
+        long sr = e4(SSFL_NR_socketpair, 1, 1 | 0x800u, 0, (uint64_t)pair);
+        if (sr == 0) {
+            int src = (int)e2(SSFL_NR_eventfd2, 1, 0x800u);
+            struct linux_iov siov, riov;
+            char sbuf[1] = {'x'}; char rbuf[4] = {0};
+            siov.base = (uint64_t)sbuf; siov.len = 1;
+            riov.base = (uint64_t)rbuf; riov.len = 1;
+            struct { uint64_t name, namelen, iov, iovlen, control, controllen, flags; } msg;
+            for (int i = 0; i < 7; i++) ((uint64_t *)&msg)[i] = 0;
+            msg.iov = (uint64_t)&siov; msg.iovlen = 1;
+            uint8_t cmsg[32];
+            for (int i = 0; i < 32; i++) cmsg[i] = 0;
+            ext_put_u64(cmsg, 20u); ext_put_u32(cmsg + 8, 1u);
+            ext_put_u32(cmsg + 12, 1u);
+            ext_put_u32(cmsg + 16, (uint32_t)src);
+            msg.control = (uint64_t)cmsg; msg.controllen = 20;
+            long sm = e3(SSFL_NR_sendmsg, (uint64_t)pair[0], (uint64_t)&msg, 0x40u);
+            msg.iov = (uint64_t)&riov; msg.controllen = 8; /* 不足一条 cmsg */
+            long rm = e3(SSFL_NR_recvmsg, (uint64_t)pair[1], (uint64_t)&msg, 0x40u);
+            int trunc_ok = (rm == 1 && (msg.flags & 0x20u) && msg.controllen == 0);
+            check("scm_rights_msg_ctrunc", sm == 1 && trunc_ok, rm);
+            if (src >= 3) (void)e1(SSFL_NR_close, (uint64_t)src);
+            (void)e1(SSFL_NR_close, (uint64_t)pair[0]);
+            (void)e1(SSFL_NR_close, (uint64_t)pair[1]);
+        } else {
+            check("scm_rights_msg_ctrunc", 0, sr);
+        }
+    }
+
+    /* memfd：创建/截断/mmap/munmap/close 生命周期与越界映射校验。 */
+    {
+        long mf = e2(SSFL_NR_memfd_create, (uint64_t)"probe-mm", 1);
+        long ft = mf >= 3 ? e2(SSFL_NR_ftruncate, (uint64_t)mf, 4096) : -999;
+        long ls = mf >= 3 ? e3(SSFL_NR_lseek, (uint64_t)mf, 0, 0) : -999;
+        const char *md = "abcd";
+        long mw = mf >= 3 ? e3(SSFL_NR_write, (uint64_t)mf,
+                                (uint64_t)md, 4) : -999;
+        uint64_t mm = (uint64_t)(mf >= 3 ? e6(SSFL_NR_mmap, 0, 4096, 3, 1,
+                                              (uint64_t)mf, 0) : -999);
+        long mun = -999, mmap_ok = 0;
+        if (mm > 0 && mm != (uint64_t)-1) {
+            volatile char *p = (volatile char *)(uintptr_t)mm;
+            mmap_ok = (p[0] == 'a' && p[3] == 'd');
+            mun = e2(SSFL_NR_munmap, mm, 4096);
+        }
+        long bad0 = mf >= 3 ? e6(SSFL_NR_mmap, 0, 0, 3, 1, (uint64_t)mf, 0) : -999;
+        long bad1 = mf >= 3 ? e6(SSFL_NR_mmap, 0, 4096, 3, 1, (uint64_t)mf, 4096) : -999;
+        check("memfd_mmap_lifecycle",
+              mf >= 3 && ft == 0 && ls == 0 && mw == 4 && mm > 0 &&
+              mmap_ok && mun == 0 && bad0 == -22 && bad1 == -22, (long)mm);
+        if (mm > 0 && mm != (uint64_t)-1) (void)e2(SSFL_NR_munmap, mm, 4096);
+        if (mf >= 3) (void)e1(SSFL_NR_close, (uint64_t)mf);
+    }
+
+    /* 多客户端 TCP：两个并发连接、accept、poll 可读、超时选项回环、
+     * MSG_DONTWAIT 空读 EAGAIN、非法 fd EBADF。 */
+    {
+        long srv = e3(SSFL_NR_socket, 2, 1 | 0x800u, 0);
+        struct ext_sockaddr_in sa;
+        sa.family = 2; sa.port = 0; sa.addr = 0x0100007fu;
+        for (int i = 0; i < 8; i++) sa.pad[i] = 0;
+        long bd = srv >= 3 ? e3(SSFL_NR_bind, (uint64_t)srv, (uint64_t)&sa, 16) : -999;
+        uint32_t slen = 16;
+        long gn = srv >= 3 ? e3(SSFL_NR_getsockname, (uint64_t)srv,
+                                 (uint64_t)&sa, (uint64_t)&slen) : -999;
+        uint16_t port = (uint16_t)((sa.port >> 8) | (sa.port << 8));
+        long ls = srv >= 3 ? e2(SSFL_NR_listen, (uint64_t)srv, 4) : -999;
+        long c1 = e3(SSFL_NR_socket, 2, 1, 0);
+        long c2 = e3(SSFL_NR_socket, 2, 1, 0);
+        sa.port = (uint16_t)((port >> 8) | (port << 8));
+        sa.addr = 0x0100007fu;
+        long cn1 = c1 >= 3 ? e3(SSFL_NR_connect, (uint64_t)c1, (uint64_t)&sa, 16) : -999;
+        long cn2 = c2 >= 3 ? e3(SSFL_NR_connect, (uint64_t)c2, (uint64_t)&sa, 16) : -999;
+        long a1 = srv >= 3 ? e4(SSFL_NR_accept4, (uint64_t)srv, 0, 0, 0x800u) : -999;
+        long a2 = srv >= 3 ? e4(SSFL_NR_accept4, (uint64_t)srv, 0, 0, 0x800u) : -999;
+        /* SO_RCVTIMEO/SO_SNDTIMEO 回环校验：level=1, opt=20/21。 */
+        struct linux_tv tv_in, tv_out;
+        tv_in.sec = 0; tv_in.usec = 200000;
+        long so1 = a1 >= 3 ? e5(SSFL_NR_setsockopt, (uint64_t)a1, 1, 20,
+                                 (uint64_t)&tv_in, 16) : -999;
+        long so2 = a1 >= 3 ? e5(SSFL_NR_setsockopt, (uint64_t)a1, 1, 21,
+                                 (uint64_t)&tv_in, 16) : -999;
+        uint32_t olen = 16;
+        tv_out.sec = 0; tv_out.usec = 0;
+        long go1 = a1 >= 3 ? e5(SSFL_NR_getsockopt, (uint64_t)a1, 1, 20,
+                                 (uint64_t)&tv_out, (uint64_t)&olen) : -999;
+        long opt_ok = (so1 == 0 && so2 == 0 && go1 == 0 && olen == 16 &&
+                       tv_out.sec == 0 && tv_out.usec == 200000);
+        const char *m1 = "c1"; const char *m2 = "c2";
+        long w1 = c1 >= 3 ? e3(SSFL_NR_write, (uint64_t)c1, (uint64_t)m1, 2) : -999;
+        long w2 = c2 >= 3 ? e3(SSFL_NR_write, (uint64_t)c2, (uint64_t)m2, 2) : -999;
+        uint8_t pf[16];
+        if (a1 >= 3 && a2 >= 3) {
+            uint32_t f1 = (uint32_t)a1, f2 = (uint32_t)a2;
+            ext_put_u32(pf, f1); ext_put_u32(pf + 4, 1u);
+            ext_put_u32(pf + 8, f2); ext_put_u32(pf + 12, 1u);
+        }
+        long pl = (a1 >= 3 && a2 >= 3) ? e3(SSFL_NR_poll, (uint64_t)pf, 2, 10) : -999;
+        uint8_t b1[4] = {0}, b2[4] = {0};
+        long r1 = a1 >= 3 ? e3(SSFL_NR_read, (uint64_t)a1, (uint64_t)b1, 2) : -999;
+        long r2 = a2 >= 3 ? e3(SSFL_NR_read, (uint64_t)a2, (uint64_t)b2, 2) : -999;
+        /* 空套接字 MSG_DONTWAIT 应返回 EAGAIN(-11)；非法 fd 返回 EBADF(-9)。 */
+        long ag = a1 >= 3 ? e4(SSFL_NR_read, (uint64_t)a1, (uint64_t)b1, 2, 0x40u) : -999;
+        long eb = e3(SSFL_NR_read, 999, (uint64_t)b1, 2);
+        check("tcp_multi_client_poll_timeout",
+              srv >= 3 && bd == 0 && gn == 0 && ls == 0 &&
+              c1 >= 3 && c2 >= 3 && cn1 == 0 && cn2 == 0 &&
+              a1 >= 3 && a2 >= 3 && opt_ok && w1 == 2 && w2 == 2 &&
+              pl == 2 && r1 == 2 && r2 == 2 && b1[0] == 'c' && b2[1] == '2' &&
+              ag == -11 && eb == -9, pl);
+        if (a2 >= 3) (void)e1(SSFL_NR_close, (uint64_t)a2);
+        if (a1 >= 3) (void)e1(SSFL_NR_close, (uint64_t)a1);
+        if (c2 >= 3) (void)e1(SSFL_NR_close, (uint64_t)c2);
+        if (c1 >= 3) (void)e1(SSFL_NR_close, (uint64_t)c1);
+        if (srv >= 3) (void)e1(SSFL_NR_close, (uint64_t)srv);
+    }
+
+    /* eventfd 信号量模式：读一次减 1，空读 EAGAIN。 */
+    {
+        long efd = e2(SSFL_NR_eventfd2, 1, 1u | 0x800u); /* 1=semaphore */
+        uint64_t rv = 0;
+        long rd1 = efd >= 3 ? e3(SSFL_NR_read, (uint64_t)efd, (uint64_t)&rv, 8) : -999;
+        long rd2 = efd >= 3 ? e3(SSFL_NR_read, (uint64_t)efd, (uint64_t)&rv, 8) : -999;
+        check("eventfd_semaphore_drain",
+              efd >= 3 && rd1 == 8 && rv == 1 && rd2 == -11, rd1);
+        if (efd >= 3) (void)e1(SSFL_NR_close, (uint64_t)efd);
+    }
+
+    /* timerfd 周期定时：两次到期均读到次数；gettime 回填间隔。 */
+    {
+        long tfd = e2(SSFL_NR_timerfd_create, 1, 0x800u);
+        struct linux_ts itv[2];
+        itv[0].sec = 0; itv[0].nsec = 10000000ll; /* 周期 10ms */
+        itv[1].sec = 0; itv[1].nsec = 10000000ll;
+        long st = tfd >= 3 ? e3(SSFL_NR_timerfd_settime, (uint64_t)tfd, 0,
+                                 (uint64_t)itv) : -999;
+        struct linux_ts cur[2];
+        long gt = tfd >= 3 ? e2(SSFL_NR_timerfd_gettime, (uint64_t)tfd,
+                                 (uint64_t)cur) : -999;
+        uint64_t exp = 0; long rr1 = -999, rr2 = -999;
+        for (int i = 0; tfd >= 3 && i < 4000; i++) {
+            rr1 = e3(SSFL_NR_read, (uint64_t)tfd, (uint64_t)&exp, 8);
+            if (rr1 == 8) break;
+            (void)e0(SSFL_NR_sched_yield);
+        }
+        for (int i = 0; tfd >= 3 && i < 4000; i++) {
+            rr2 = e3(SSFL_NR_read, (uint64_t)tfd, (uint64_t)&exp, 8);
+            if (rr2 == 8) break;
+            (void)e0(SSFL_NR_sched_yield);
+        }
+        check("timerfd_periodic_two_reads",
+              tfd >= 3 && st == 0 && gt == 0 && cur[0].nsec == 10000000ll &&
+              rr1 == 8 && rr2 == 8, rr2);
+        if (tfd >= 3) (void)e1(SSFL_NR_close, (uint64_t)tfd);
+    }
+
+    /* epoll 多 fd：两个 eventfd 同时就绪；重复 ADD 返回 EEXIST(-17)，MOD 成功。 */
+    {
+        long ep = e1(SSFL_NR_epoll_create1, 0x800u);
+        long f1 = e2(SSFL_NR_eventfd2, 0, 0x800u);
+        long f2 = e2(SSFL_NR_eventfd2, 0, 0x800u);
+        struct ext_epoll_event ev1, ev2, out[2];
+        ev1.events = 1; ev1.data = 0x1111;
+        ev2.events = 1; ev2.data = 0x2222;
+        long c1 = (ep >= 3 && f1 >= 3) ?
+            e4(SSFL_NR_epoll_ctl, (uint64_t)ep, 1, (uint64_t)f1, (uint64_t)&ev1) : -999;
+        long c2 = (ep >= 3 && f2 >= 3) ?
+            e4(SSFL_NR_epoll_ctl, (uint64_t)ep, 1, (uint64_t)f2, (uint64_t)&ev2) : -999;
+        long dup = (ep >= 3 && f1 >= 3) ?
+            e4(SSFL_NR_epoll_ctl, (uint64_t)ep, 1, (uint64_t)f1, (uint64_t)&ev1) : -999;
+        long mod = (ep >= 3 && f1 >= 3) ?
+            e4(SSFL_NR_epoll_ctl, (uint64_t)ep, 3, (uint64_t)f1, (uint64_t)&ev1) : -999;
+        uint64_t one = 1;
+        long w1 = f1 >= 3 ? e3(SSFL_NR_write, (uint64_t)f1, (uint64_t)&one, 8) : -999;
+        long w2 = f2 >= 3 ? e3(SSFL_NR_write, (uint64_t)f2, (uint64_t)&one, 8) : -999;
+        long wt = ep >= 3 ? e4(SSFL_NR_epoll_wait, (uint64_t)ep,
+                                (uint64_t)out, 2, 50) : -999;
+        long d1 = (ep >= 3 && f1 >= 3) ?
+            e4(SSFL_NR_epoll_ctl, (uint64_t)ep, 2, (uint64_t)f1, 0) : -999;
+        long d2 = (ep >= 3 && f2 >= 3) ?
+            e4(SSFL_NR_epoll_ctl, (uint64_t)ep, 2, (uint64_t)f2, 0) : -999;
+        check("epoll_multi_fd_exist_mod",
+              ep >= 3 && f1 >= 3 && f2 >= 3 && c1 == 0 && c2 == 0 &&
+              dup == -17 && mod == 0 && w1 == 8 && w2 == 8 && wt == 2 &&
+              d1 == 0 && d2 == 0, wt);
+        if (f2 >= 3) (void)e1(SSFL_NR_close, (uint64_t)f2);
+        if (f1 >= 3) (void)e1(SSFL_NR_close, (uint64_t)f1);
+        if (ep >= 3) (void)e1(SSFL_NR_close, (uint64_t)ep);
     }
 }

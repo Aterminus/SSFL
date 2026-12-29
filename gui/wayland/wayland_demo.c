@@ -6,20 +6,27 @@
  * 仅通过 AF_UNIX 流套接字讲标准 Wayland wire 消息：
  *   连接 /tmp/wayland-0（失败重试，容忍合成器稍后启动）；
  *   wl_display.get_registry + sync，解析 global 事件并 bind
- *   wl_compositor / wl_shm / wl_seat / xdg_wm_base（version=1）；
+ *   wl_compositor / wl_shm / wl_seat / wl_output(×2) / xdg_wm_base /
+ *   zxdg_decoration_manager_v1；
  *   memfd_create + ftruncate + mmap 创建共享内存池，wl_shm.create_pool
  *   经 sendmsg 的 SCM_RIGHTS cmsg 把 memfd fd 传给服务端；
  *   create_buffer 560x360 stride 2240 XRGB8888；create_surface /
  *   get_xdg_surface / get_toplevel，set_title / set_app_id；
+ *   get_toplevel_decoration 并请求服务端装饰；seat 绑定 pointer / keyboard /
+ *   touch；接收 keyboard.keymap memfd（SCM_RIGHTS）并统计字节数；
  *   初始 commit，等待 configure 后 ack_configure，attach + damage +
- *   frame + commit 首帧；处理 seat capabilities / pointer / keyboard /
- *   toplevel close，输入后重绘并 commit。
+ *   frame + commit 首帧；处理 seat capabilities / pointer(axis/frame) /
+ *   keyboard / touch / decoration configure / toplevel close。
+ *
+ * 退出前输出量化指标：全局接口数、已绑定接口数、输出数、事件总数、错误数、
+ * 轴事件数、触摸事件数、装饰 configure 数、keymap fd 字节数。
  *
  * 不调用任何 skygui 私有接口；除 raw Linux x86_64 syscall 外无外部依赖。
  * 编译口径：-nostdlib -static -no-pie -ffreestanding，入口 _start。
  * ==========================================================================*/
 #include <stdint.h>
 #include <stddef.h>
+#include "wl_protocol.h"
 
 /* -------------------------------------------------------------------------- */
 /* Linux x86_64 原生系统调用号                                                 */
@@ -33,6 +40,7 @@
 #define NR_socket      41u
 #define NR_connect     42u
 #define NR_sendmsg     46u
+#define NR_recvmsg     47u
 #define NR_ftruncate   77u
 #define NR_mmap        9u
 #define NR_munmap      11u
@@ -104,6 +112,15 @@ static int fmt_int(char *out, int32_t v)
     while (p > 0) out[q++] = tmp[--p];
     out[q] = '\0';
     return q;
+}
+
+static void log_int(const char *pre, uint32_t v)
+{
+    char buf[24];
+    log_str(pre);
+    fmt_int(buf, (int32_t)v);
+    log_str(buf);
+    log_str("\n");
 }
 
 static void sleep_ms(uint32_t ms)
@@ -185,15 +202,20 @@ static const uint8_t g_font[128][8] = {
 #define OBJ_COMPOSITOR 4u
 #define OBJ_SHM        5u
 #define OBJ_SEAT       6u
-#define OBJ_XDG_BASE   7u
-#define OBJ_POOL       8u
-#define OBJ_BUFFER     9u
-#define OBJ_SURFACE    10u
-#define OBJ_XDG_SURF   11u
-#define OBJ_TOPLEVEL   12u
-#define OBJ_POINTER    13u
-#define OBJ_KEYBOARD   14u
-#define OBJ_FRAME_CB   15u
+#define OBJ_OUTPUT0    7u
+#define OBJ_OUTPUT1    8u
+#define OBJ_XDG_BASE   9u
+#define OBJ_DECO_MGR   10u
+#define OBJ_POOL       11u
+#define OBJ_BUFFER     12u
+#define OBJ_SURFACE    13u
+#define OBJ_XDG_SURF   14u
+#define OBJ_TOPLEVEL   15u
+#define OBJ_POINTER    16u
+#define OBJ_KEYBOARD   17u
+#define OBJ_TOUCH      18u
+#define OBJ_FRAME_CB   19u
+#define OBJ_DECO       20u
 
 /* 接口编码（本地分派用） */
 #define IF_DISPLAY     0u
@@ -208,12 +230,18 @@ static const uint8_t g_font[128][8] = {
 #define IF_XDG_WM_BASE 11u
 #define IF_XDG_SURFACE 12u
 #define IF_XDG_TOPLEVEL 13u
+#define IF_OUTPUT      14u
+#define IF_DECO_MGR    15u
+#define IF_DECO        16u
+#define IF_TOUCH       17u
 
 /* wl_shm format */
 #define SHM_FORMAT_XRGB8888 1u
 
-/* evdev 键码 / 特殊键约定（与服务端一致） */
-#define KEY_ESC 0xFEu
+/* evdev 键码（ESC）与鼠标键 */
+#define KEY_ESC 1u
+#define BTN_LEFT 0x110u
+#define BTN_MIDDLE 0x112u
 
 /* 颜色：LE uint32，内存字节序 B,G,R,X */
 #define COL(r,g,b) (0xFF000000u | ((uint32_t)(r) << 16) | \
@@ -235,6 +263,19 @@ static demo_state_t g_st;
 
 static uint32_t *g_shm;                 /* mmap 共享内存 */
 static uint8_t  g_iface[32];            /* obj -> 接口编码 */
+
+/* 量化统计 */
+static uint32_t g_n_globals;
+static uint32_t g_n_bound;
+static uint32_t g_n_outputs;
+static uint32_t g_ev_total;
+static uint32_t g_errors;
+static uint32_t g_axis_ev;
+static uint32_t g_touch_ev;
+static uint32_t g_deco_cfg;
+static uint32_t g_keyboard_ev;
+static uint32_t g_pointer_ev;
+static uint32_t g_keymap_bytes;
 
 /* -------------------------------------------------------------------------- */
 /* 像素缓冲绘制（直接写共享内存）                                              */
@@ -363,11 +404,7 @@ static long msg_send_plain(int fd, uint32_t obj, uint32_t opcode)
     return rc;
 }
 
-/* 带 SCM_RIGHTS fd 的 sendmsg（x86_64 Linux ABI 手工布局）。
- * msghdr 字段偏移：msg_name 0, msg_namelen 8, msg_iov 16, msg_iovlen 24,
- * msg_control 32, msg_controllen 40, msg_flags 48。
- * cmsghdr：cmsg_len 0, cmsg_level 8, cmsg_type 12, data 16；
- * 1 个 int fd 占用 24 字节（CMSG_SPACE(4)）。 */
+/* 带 SCM_RIGHTS fd 的 sendmsg（x86_64 Linux ABI 手工布局）。 */
 static long msg_send_fds(int fd, uint32_t obj, uint32_t opcode, int send_fd)
 {
     msg_fill_header(obj, opcode);
@@ -378,28 +415,24 @@ static long msg_send_fds(int fd, uint32_t obj, uint32_t opcode, int send_fd)
 
     uint8_t cmsg[24];
     memzero(cmsg, sizeof(cmsg));
-    /* cmsg_len = 16 头 + 4 fd */
     size_t cmsg_len = 16u + 4u;
     cmsg[0]  = (uint8_t)(cmsg_len & 0xFFu);
     cmsg[1]  = (uint8_t)((cmsg_len >> 8) & 0xFFu);
     cmsg[2]  = (uint8_t)((cmsg_len >> 16) & 0xFFu);
     cmsg[3]  = (uint8_t)(cmsg_len >> 24);
-    cmsg[8]  = SOL_SOCKET & 0xFFu;   /* cmsg_level（x86_64 cmsghdr: offset 8） */
-    cmsg[9]  = 0; cmsg[10] = 0; cmsg[11] = 0;
-    cmsg[12] = SCM_RIGHTS & 0xFFu;   /* cmsg_type（offset 12） */
-    cmsg[13] = 0; cmsg[14] = 0; cmsg[15] = 0;
+    cmsg[8]  = SOL_SOCKET & 0xFFu;
+    cmsg[12] = SCM_RIGHTS & 0xFFu;
     cmsg[16] = (uint8_t)(send_fd & 0xFFu);
     cmsg[17] = (uint8_t)((send_fd >> 8) & 0xFFu);
     cmsg[18] = (uint8_t)((send_fd >> 16) & 0xFFu);
     cmsg[19] = (uint8_t)(send_fd >> 24);
 
-    /* msghdr 56 字节（含尾部对齐填充） */
     uint64_t mhdr[7];
     memzero(mhdr, sizeof(mhdr));
-    mhdr[2] = (uint64_t)(uintptr_t)&iov;     /* msg_iov */
-    mhdr[3] = 1u;                            /* msg_iovlen */
-    mhdr[4] = (uint64_t)(uintptr_t)cmsg;    /* msg_control */
-    mhdr[5] = sizeof(cmsg);                  /* msg_controllen */
+    mhdr[2] = (uint64_t)(uintptr_t)&iov;
+    mhdr[3] = 1u;
+    mhdr[4] = (uint64_t)(uintptr_t)cmsg;
+    mhdr[5] = sizeof(cmsg);
 
     long rc = sx6(NR_sendmsg, (uint64_t)fd, (uint64_t)(uintptr_t)mhdr,
                   0u, 0, 0, 0);
@@ -408,9 +441,12 @@ static long msg_send_fds(int fd, uint32_t obj, uint32_t opcode, int send_fd)
 }
 
 /* -------------------------------------------------------------------------- */
-/* 线路读取与事件解析                                                         */
+/* 线路读取与事件解析（支持 SCM_RIGHTS 附属 fd）                                */
 /* -------------------------------------------------------------------------- */
-static uint8_t g_ev[1024];
+static uint8_t g_rx[1024];
+static uint8_t g_ev_args[1024];
+static size_t  g_rx_len;
+static int32_t g_rx_fd = -1;
 
 static uint32_t rd32(const uint8_t *p)
 {
@@ -418,15 +454,54 @@ static uint32_t rd32(const uint8_t *p)
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static int read_full(int fd, void *buf, size_t len)
+struct lx_iovec_d { uint64_t iov_base; uint64_t iov_len; };
+struct lx_msghdr_d {
+    uint64_t msg_name;
+    uint32_t msg_namelen;
+    uint32_t _pad0;
+    uint64_t msg_iov;
+    uint64_t msg_iovlen;
+    uint64_t msg_control;
+    uint64_t msg_controllen;
+    int32_t  msg_flags;
+    int32_t  _pad1;
+};
+
+static int32_t parse_scm_rights(const uint8_t *ctrl, size_t ctrl_len)
 {
-    uint8_t *p = (uint8_t *)buf;
-    size_t off = 0;
-    while (off < len) {
-        long n = sx6(NR_read, (uint64_t)fd, (uint64_t)(uintptr_t)(p + off),
-                     (uint64_t)(len - off), 0, 0, 0);
-        if (n <= 0) return -1;
-        off += (size_t)n;
+    if (!ctrl || ctrl_len < 16u) return -1;
+    uint64_t clen = (uint64_t)ctrl[0] | ((uint64_t)ctrl[1] << 8) |
+                    ((uint64_t)ctrl[2] << 16) | ((uint64_t)ctrl[3] << 24) |
+                    ((uint64_t)ctrl[4] << 32) | ((uint64_t)ctrl[5] << 40) |
+                    ((uint64_t)ctrl[6] << 48) | ((uint64_t)ctrl[7] << 56);
+    if (clen < 16u || clen > ctrl_len) return -1;
+    uint32_t level = (uint32_t)ctrl[8] | ((uint32_t)ctrl[9] << 8);
+    uint32_t ctype = (uint32_t)ctrl[12] | ((uint32_t)ctrl[13] << 8);
+    if (level != SOL_SOCKET || ctype != SCM_RIGHTS) return -1;
+    return (int32_t)rd32(ctrl + 16u);
+}
+
+static int recv_one(int fd)
+{
+    struct lx_iovec_d iov;
+    struct lx_msghdr_d msg;
+    uint8_t buf[1024];
+    uint8_t ctrl[256];
+    memzero(&msg, sizeof(msg));
+    iov.iov_base = (uint64_t)(uintptr_t)buf;
+    iov.iov_len = sizeof(buf);
+    msg.msg_iov = (uint64_t)(uintptr_t)&iov;
+    msg.msg_iovlen = 1u;
+    msg.msg_control = (uint64_t)(uintptr_t)ctrl;
+    msg.msg_controllen = sizeof(ctrl);
+
+    long n = sx6(NR_recvmsg, (uint64_t)fd, (uint64_t)(uintptr_t)&msg,
+                 0u, 0, 0, 0);
+    if (n <= 0) return -1;
+    if (g_rx_len + (size_t)n > sizeof(g_rx)) return -1;
+    for (long i = 0; i < n; i++) g_rx[g_rx_len++] = buf[(size_t)i];
+    if (msg.msg_controllen > 0u) {
+        g_rx_fd = parse_scm_rights(ctrl, (size_t)msg.msg_controllen);
     }
     return 0;
 }
@@ -435,17 +510,29 @@ static int read_full(int fd, void *buf, size_t len)
 static int read_event(int fd, uint32_t *obj, uint32_t *op,
                       const uint8_t **args, size_t *args_len)
 {
-    uint8_t hdr[8];
-    if (read_full(fd, hdr, sizeof(hdr)) < 0) return -1;
-    uint32_t o = rd32(hdr);
-    uint32_t so = rd32(hdr + 4);
-    uint32_t size = so >> 16;
-    uint32_t opcode = so & 0xFFFFu;
-    if (size < 8u || size > sizeof(g_ev)) return -1;
-    if (read_full(fd, g_ev, size - 8u) < 0) return -1;
-    *obj = o; *op = opcode;
-    *args = g_ev; *args_len = size - 8u;
-    return 0;
+    for (;;) {
+        if (g_rx_len >= 8u) {
+            uint32_t o = rd32(g_rx);
+            uint32_t so = rd32(g_rx + 4u);
+            uint32_t size = so >> 16;
+            uint32_t opcode = so & 0xFFFFu;
+            if (size >= 8u && size <= sizeof(g_rx) &&
+                (size & 3u) == 0u && g_rx_len >= size) {
+                *obj = o; *op = opcode;
+                /* 先拷贝参数再前移缓冲，避免 args 指向被后续事件覆盖的字节。 */
+                for (size_t i = 0; i + 8u < size; i++)
+                    g_ev_args[i] = g_rx[8u + i];
+                *args = g_ev_args;
+                *args_len = size - 8u;
+                /* 消费该条消息，前移缓冲。 */
+                size_t left = g_rx_len - size;
+                for (size_t i = 0; i < left; i++) g_rx[i] = g_rx[size + i];
+                g_rx_len = left;
+                return 0;
+            }
+        }
+        if (recv_one(fd) < 0) return -1;
+    }
 }
 
 /* 从事件参数解析 Wayland string（写回临时缓冲，返回长度）。 */
@@ -456,6 +543,25 @@ static size_t parse_string(const uint8_t *a, char *out, size_t out_cap)
     while (i + 1 < len && i + 1 < out_cap) { out[i] = (char)a[4 + i]; i++; }
     out[i] = '\0';
     return len;
+}
+
+/* 读取附属 fd 上的 keymap 内容并统计字节数。 */
+static void consume_keymap_fd(uint32_t size)
+{
+    if (g_rx_fd < 0) return;
+    uint8_t buf[256];
+    uint32_t off = 0u;
+    while (off < size) {
+        uint32_t want = sizeof(buf);
+        if (want > size - off) want = size - off;
+        long n = sx6(NR_read, (uint64_t)g_rx_fd,
+                     (uint64_t)(uintptr_t)buf, (uint64_t)want, 0, 0, 0);
+        if (n <= 0) break;
+        off += (uint32_t)n;
+    }
+    g_keymap_bytes += off;
+    (void)sx6(NR_close, (uint64_t)g_rx_fd, 0, 0, 0, 0, 0);
+    g_rx_fd = -1;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -492,14 +598,14 @@ static void wl_sync(int fd, uint32_t cb)
 {
     msg_reset();
     msg_u32(cb);
-    (void)msg_send_plain(fd, OBJ_DISPLAY, 0);
+    (void)msg_send_plain(fd, OBJ_DISPLAY, WL_DISPLAY_REQ_SYNC);
 }
 
 static void wl_get_registry(int fd, uint32_t reg)
 {
     msg_reset();
     msg_u32(reg);
-    (void)msg_send_plain(fd, OBJ_DISPLAY, 1);
+    (void)msg_send_plain(fd, OBJ_DISPLAY, WL_DISPLAY_REQ_GET_REGISTRY);
 }
 
 static void registry_bind(int fd, uint32_t name, const char *iface,
@@ -510,7 +616,7 @@ static void registry_bind(int fd, uint32_t name, const char *iface,
     msg_str(iface);
     msg_u32(version);
     msg_u32(new_id);
-    (void)msg_send_plain(fd, OBJ_REGISTRY, 0);
+    (void)msg_send_plain(fd, OBJ_REGISTRY, WL_REGISTRY_REQ_BIND);
 }
 
 static void shm_create_pool(int fd, uint32_t pool_id, int memfd, uint32_t size)
@@ -518,7 +624,7 @@ static void shm_create_pool(int fd, uint32_t pool_id, int memfd, uint32_t size)
     msg_reset();
     msg_u32(pool_id);
     msg_u32(size);
-    (void)msg_send_fds(fd, OBJ_SHM, 0, memfd);
+    (void)msg_send_fds(fd, OBJ_SHM, WL_SHM_REQ_CREATE_POOL, memfd);
 }
 
 static void pool_create_buffer(int fd, uint32_t buf_id, int32_t offset,
@@ -532,14 +638,14 @@ static void pool_create_buffer(int fd, uint32_t buf_id, int32_t offset,
     msg_u32((uint32_t)h);
     msg_u32((uint32_t)stride);
     msg_u32(format);
-    (void)msg_send_plain(fd, OBJ_POOL, 0);
+    (void)msg_send_plain(fd, OBJ_POOL, WL_SHM_POOL_REQ_CREATE_BUFFER);
 }
 
 static void compositor_create_surface(int fd, uint32_t surf)
 {
     msg_reset();
     msg_u32(surf);
-    (void)msg_send_plain(fd, OBJ_COMPOSITOR, 0);
+    (void)msg_send_plain(fd, OBJ_COMPOSITOR, WL_COMPOSITOR_REQ_CREATE_SURFACE);
 }
 
 static void xdg_base_get_surface(int fd, uint32_t xdg_surf, uint32_t surf)
@@ -547,28 +653,43 @@ static void xdg_base_get_surface(int fd, uint32_t xdg_surf, uint32_t surf)
     msg_reset();
     msg_u32(xdg_surf);
     msg_u32(surf);
-    (void)msg_send_plain(fd, OBJ_XDG_BASE, 2);
+    (void)msg_send_plain(fd, OBJ_XDG_BASE, XDG_WM_BASE_REQ_GET_SURFACE);
 }
 
 static void xdg_surf_get_toplevel(int fd, uint32_t top)
 {
     msg_reset();
     msg_u32(top);
-    (void)msg_send_plain(fd, OBJ_XDG_SURF, 1);
+    (void)msg_send_plain(fd, OBJ_XDG_SURF, XDG_SURFACE_REQ_GET_TOPLEVEL);
 }
 
 static void toplevel_set_title(int fd, const char *title)
 {
     msg_reset();
     msg_str(title);
-    (void)msg_send_plain(fd, OBJ_TOPLEVEL, 2);
+    (void)msg_send_plain(fd, OBJ_TOPLEVEL, XDG_TOPLEVEL_REQ_SET_TITLE);
 }
 
 static void toplevel_set_app_id(int fd, const char *app_id)
 {
     msg_reset();
     msg_str(app_id);
-    (void)msg_send_plain(fd, OBJ_TOPLEVEL, 3);
+    (void)msg_send_plain(fd, OBJ_TOPLEVEL, XDG_TOPLEVEL_REQ_SET_APP_ID);
+}
+
+static void deco_get_decoration(int fd, uint32_t deco, uint32_t toplevel)
+{
+    msg_reset();
+    msg_u32(deco);
+    msg_u32(toplevel);
+    (void)msg_send_plain(fd, OBJ_DECO_MGR, ZDECOR_MGR_REQ_GET_TOPLEVEL_DECO);
+}
+
+static void deco_set_mode(int fd, uint32_t mode)
+{
+    msg_reset();
+    msg_u32(mode);
+    (void)msg_send_plain(fd, OBJ_DECO, ZDECOR_REQ_SET_MODE);
 }
 
 static void surface_attach(int fd, uint32_t buf)
@@ -576,7 +697,7 @@ static void surface_attach(int fd, uint32_t buf)
     msg_reset();
     msg_u32(buf);
     msg_u32(0); msg_u32(0);
-    (void)msg_send_plain(fd, OBJ_SURFACE, 1);
+    (void)msg_send_plain(fd, OBJ_SURFACE, WL_SURFACE_REQ_ATTACH);
 }
 
 static void surface_damage(int fd, int32_t x, int32_t y, int32_t w, int32_t h)
@@ -584,41 +705,48 @@ static void surface_damage(int fd, int32_t x, int32_t y, int32_t w, int32_t h)
     msg_reset();
     msg_u32((uint32_t)x); msg_u32((uint32_t)y);
     msg_u32((uint32_t)w); msg_u32((uint32_t)h);
-    (void)msg_send_plain(fd, OBJ_SURFACE, 2);
+    (void)msg_send_plain(fd, OBJ_SURFACE, WL_SURFACE_REQ_DAMAGE);
 }
 
 static void surface_frame(int fd, uint32_t cb)
 {
     msg_reset();
     msg_u32(cb);
-    (void)msg_send_plain(fd, OBJ_SURFACE, 3);
+    (void)msg_send_plain(fd, OBJ_SURFACE, WL_SURFACE_REQ_FRAME);
 }
 
 static void surface_commit(int fd)
 {
     msg_reset();
-    (void)msg_send_plain(fd, OBJ_SURFACE, 6);
+    (void)msg_send_plain(fd, OBJ_SURFACE, WL_SURFACE_REQ_COMMIT);
 }
 
 static void xdg_surf_ack(int fd, uint32_t serial)
 {
     msg_reset();
     msg_u32(serial);
-    (void)msg_send_plain(fd, OBJ_XDG_SURF, 4);
+    (void)msg_send_plain(fd, OBJ_XDG_SURF, XDG_SURFACE_REQ_ACK_CONFIGURE);
 }
 
 static void seat_get_pointer(int fd, uint32_t pointer)
 {
     msg_reset();
     msg_u32(pointer);
-    (void)msg_send_plain(fd, OBJ_SEAT, 0);
+    (void)msg_send_plain(fd, OBJ_SEAT, WL_SEAT_REQ_GET_POINTER);
 }
 
 static void seat_get_keyboard(int fd, uint32_t keyboard)
 {
     msg_reset();
     msg_u32(keyboard);
-    (void)msg_send_plain(fd, OBJ_SEAT, 1);
+    (void)msg_send_plain(fd, OBJ_SEAT, WL_SEAT_REQ_GET_KEYBOARD);
+}
+
+static void seat_get_touch(int fd, uint32_t touch)
+{
+    msg_reset();
+    msg_u32(touch);
+    (void)msg_send_plain(fd, OBJ_SEAT, WL_SEAT_REQ_GET_TOUCH);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -721,6 +849,25 @@ static void commit_frame(int fd)
 }
 
 /* -------------------------------------------------------------------------- */
+/* 量化指标汇总                                                                */
+/* -------------------------------------------------------------------------- */
+static void print_summary(void)
+{
+    log_str("[wldemo] === summary ===\n");
+    log_int("[wldemo] globals:       ", g_n_globals);
+    log_int("[wldemo] bound:         ", g_n_bound);
+    log_int("[wldemo] outputs:       ", g_n_outputs);
+    log_int("[wldemo] events:        ", g_ev_total);
+    log_int("[wldemo] pointer ev:    ", g_pointer_ev);
+    log_int("[wldemo] keyboard ev:   ", g_keyboard_ev);
+    log_int("[wldemo] axis ev:       ", g_axis_ev);
+    log_int("[wldemo] touch ev:      ", g_touch_ev);
+    log_int("[wldemo] deco configure:", g_deco_cfg);
+    log_int("[wldemo] keymap bytes:  ", g_keymap_bytes);
+    log_int("[wldemo] errors:        ", g_errors);
+}
+
+/* -------------------------------------------------------------------------- */
 /* 主流程                                                                      */
 /* -------------------------------------------------------------------------- */
 static int demo_main(void)
@@ -754,52 +901,67 @@ static int demo_main(void)
 
     while (!got_done) {
         uint32_t obj, op; const uint8_t *a; size_t alen;
-        if (read_event(fd, &obj, &op, &a, &alen) < 0) return 1;
+        if (read_event(fd, &obj, &op, &a, &alen) < 0) { print_summary(); return 1; }
+        g_ev_total++;
         uint8_t iface = g_iface[obj];
-        if (iface == IF_REGISTRY && op == 0u && n_glob < 8) {
+        if (iface == IF_REGISTRY && op == WL_REGISTRY_EV_GLOBAL && n_glob < 8) {
             glob_name[n_glob] = rd32(a);
             parse_string(a + 4, glob_iface[n_glob], sizeof(glob_iface[n_glob]));
             glob_version[n_glob] = rd32(a + 4 + 4 +
                 ((rd32(a + 4) + 3u) & ~3u));
             n_glob++;
-        } else if (iface == IF_CALLBACK && op == 0u) {
+            g_n_globals++;
+        } else if (iface == IF_CALLBACK && op == WL_CALLBACK_EV_DONE) {
             got_done = 1;
         }
     }
-    log_str("[wldemo] globals\n");
+    log_str("[wldemo] globals received\n");
 
-    /* bind 四个全局（版本取全局公告值，契约 v1 均为 1） */
+    /* bind 全部识别全局；输出按出现顺序绑定到 OBJ_OUTPUT0/1。 */
+    uint32_t out_id[2] = { OBJ_OUTPUT0, OBJ_OUTPUT1 };
+    uint32_t out_slot = 0;
     for (int i = 0; i < n_glob; i++) {
-        if (memeq(glob_iface[i], "wl_compositor")) {
-            registry_bind(fd, glob_name[i], "wl_compositor",
+        if (memeq(glob_iface[i], WL_IFACE_WL_COMPOSITOR)) {
+            registry_bind(fd, glob_name[i], WL_IFACE_WL_COMPOSITOR,
                           glob_version[i], OBJ_COMPOSITOR);
-            g_iface[OBJ_COMPOSITOR] = IF_COMPOSITOR;
-        } else if (memeq(glob_iface[i], "wl_shm")) {
-            registry_bind(fd, glob_name[i], "wl_shm",
+            g_iface[OBJ_COMPOSITOR] = IF_COMPOSITOR; g_n_bound++;
+        } else if (memeq(glob_iface[i], WL_IFACE_WL_SHM)) {
+            registry_bind(fd, glob_name[i], WL_IFACE_WL_SHM,
                           glob_version[i], OBJ_SHM);
-            g_iface[OBJ_SHM] = IF_SHM;
-        } else if (memeq(glob_iface[i], "wl_seat")) {
-            registry_bind(fd, glob_name[i], "wl_seat",
+            g_iface[OBJ_SHM] = IF_SHM; g_n_bound++;
+        } else if (memeq(glob_iface[i], WL_IFACE_WL_SEAT)) {
+            registry_bind(fd, glob_name[i], WL_IFACE_WL_SEAT,
                           glob_version[i], OBJ_SEAT);
-            g_iface[OBJ_SEAT] = IF_SEAT;
-        } else if (memeq(glob_iface[i], "xdg_wm_base")) {
-            registry_bind(fd, glob_name[i], "xdg_wm_base",
+            g_iface[OBJ_SEAT] = IF_SEAT; g_n_bound++;
+        } else if (memeq(glob_iface[i], WL_IFACE_WL_OUTPUT)) {
+            if (out_slot < 2u) {
+                registry_bind(fd, glob_name[i], WL_IFACE_WL_OUTPUT,
+                              glob_version[i], out_id[out_slot]);
+                g_iface[out_id[out_slot]] = IF_OUTPUT;
+                out_slot++; g_n_outputs++; g_n_bound++;
+            }
+        } else if (memeq(glob_iface[i], WL_IFACE_XDG_WM_BASE)) {
+            registry_bind(fd, glob_name[i], WL_IFACE_XDG_WM_BASE,
                           glob_version[i], OBJ_XDG_BASE);
-            g_iface[OBJ_XDG_BASE] = IF_XDG_WM_BASE;
+            g_iface[OBJ_XDG_BASE] = IF_XDG_WM_BASE; g_n_bound++;
+        } else if (memeq(glob_iface[i], WL_IFACE_ZDECOR_MGR)) {
+            registry_bind(fd, glob_name[i], WL_IFACE_ZDECOR_MGR,
+                          glob_version[i], OBJ_DECO_MGR);
+            g_iface[OBJ_DECO_MGR] = IF_DECO_MGR; g_n_bound++;
         }
     }
 
     /* 共享内存：memfd + ftruncate + mmap */
     int memfd = (int)sx6(NR_memfd_create, (uint64_t)(uintptr_t)"sky-shm",
                          0u, 0, 0, 0, 0);
-    if (memfd < 0) { log_str("[wldemo] memfd failed\n"); return 1; }
+    if (memfd < 0) { log_str("[wldemo] memfd failed\n"); print_summary(); return 1; }
     (void)sx6(NR_ftruncate, (uint64_t)memfd, (uint64_t)SHM_SIZE,
               0, 0, 0, 0);
     g_shm = (uint32_t *)(uintptr_t)sx6(NR_mmap, 0u, (uint64_t)SHM_SIZE,
               (uint64_t)(PROT_READ | PROT_WRITE), (uint64_t)MAP_SHARED,
               (uint64_t)memfd, 0u);
     if (g_shm == (uint32_t *)(uintptr_t)-1) {
-        log_str("[wldemo] mmap failed\n"); return 1;
+        log_str("[wldemo] mmap failed\n"); print_summary(); return 1;
     }
 
     shm_create_pool(fd, OBJ_POOL, memfd, SHM_SIZE);
@@ -818,6 +980,11 @@ static int demo_main(void)
     toplevel_set_title(fd, "Wayland - wayland_demo");
     toplevel_set_app_id(fd, "wayland_demo");
 
+    /* 装饰：绑定 decoration 代理并请求服务端装饰。 */
+    deco_get_decoration(fd, OBJ_DECO, OBJ_TOPLEVEL);
+    g_iface[OBJ_DECO] = IF_DECO;
+    deco_set_mode(fd, ZDECOR_MODE_SERVER_SIDE);
+
     surface_commit(fd);   /* 初始 commit */
 
     /* 等待 configure（toplevel + xdg_surface serial） */
@@ -825,17 +992,34 @@ static int demo_main(void)
     int got_toplevel_cfg = 0;
     while (!g_st.configured) {
         uint32_t obj, op; const uint8_t *a; size_t alen;
-        if (read_event(fd, &obj, &op, &a, &alen) < 0) return 1;
+        if (read_event(fd, &obj, &op, &a, &alen) < 0) { print_summary(); return 1; }
+        g_ev_total++;
         uint8_t iface = g_iface[obj];
-        if (iface == IF_XDG_TOPLEVEL && op == 0u) {
+        if (iface == IF_XDG_TOPLEVEL && op == XDG_TOPLEVEL_EV_CONFIGURE) {
             got_toplevel_cfg = 1;
-        } else if (iface == IF_XDG_SURFACE && op == 0u) {
+        } else if (iface == IF_XDG_SURFACE && op == XDG_SURFACE_EV_CONFIGURE) {
             cfg_serial = rd32(a);
             g_st.configured = 1;
-        } else if (iface == IF_SEAT && op == 0u) {
+        } else if (iface == IF_SEAT && op == WL_SEAT_EV_CAPABILITIES) {
             uint32_t caps = rd32(a);
-            if (caps & 1u) { seat_get_pointer(fd, OBJ_POINTER); g_iface[OBJ_POINTER] = IF_POINTER; }
-            if (caps & 2u) { seat_get_keyboard(fd, OBJ_KEYBOARD); g_iface[OBJ_KEYBOARD] = IF_KEYBOARD; }
+            if (caps & WL_SEAT_CAP_POINTER) {
+                seat_get_pointer(fd, OBJ_POINTER);
+                g_iface[OBJ_POINTER] = IF_POINTER;
+            }
+            if (caps & WL_SEAT_CAP_KEYBOARD) {
+                seat_get_keyboard(fd, OBJ_KEYBOARD);
+                g_iface[OBJ_KEYBOARD] = IF_KEYBOARD;
+            }
+            if (caps & WL_SEAT_CAP_TOUCH) {
+                seat_get_touch(fd, OBJ_TOUCH);
+                g_iface[OBJ_TOUCH] = IF_TOUCH;
+            }
+        } else if (iface == IF_DECO && op == ZDECOR_EV_CONFIGURE) {
+            g_deco_cfg++;
+        } else if (iface == IF_KEYBOARD && op == WL_KEYBOARD_EV_KEYMAP) {
+            uint32_t size = rd32(a + 4u);
+            consume_keymap_fd(size);
+            g_keyboard_ev++;
         }
     }
     (void)got_toplevel_cfg;
@@ -858,18 +1042,20 @@ static int demo_main(void)
 
         uint32_t obj, op; const uint8_t *a; size_t alen;
         if (read_event(fd, &obj, &op, &a, &alen) < 0) break;
+        g_ev_total++;
         uint8_t iface = g_iface[obj];
 
         int quit = 0;
         int redraw = 0;
 
         if (iface == IF_POINTER) {
+            g_pointer_ev++;
             switch (op) {
-                case 0: /* enter */
+                case WL_POINTER_EV_ENTER:
                     g_st.mx = (int32_t)(int32_t)rd32(a + 8) >> 16;
                     g_st.my = (int32_t)(int32_t)rd32(a + 12) >> 16;
                     break;
-                case 2: /* motion */
+                case WL_POINTER_EV_MOTION:
                     g_st.mx = (int32_t)(int32_t)rd32(a + 4) >> 16;
                     g_st.my = (int32_t)(int32_t)rd32(a + 8) >> 16;
                     g_st.hover = point_in(g_st.mx, g_st.my, BTN_X, BTN_Y,
@@ -877,14 +1063,16 @@ static int demo_main(void)
                     g_st.last_ev = 1u;
                     redraw = 1;
                     break;
-                case 3: { /* button */
+                case WL_POINTER_EV_BUTTON: {
                     uint32_t button = rd32(a + 8);
                     uint32_t state = rd32(a + 12);
-                    uint32_t bit = (button == 0x110u) ? 1u :
-                                   (button == 0x112u) ? 2u : 4u;
-                    if (state == 1u) g_st.buttons |= bit;
-                    else             g_st.buttons &= ~bit;
-                    if (state == 1u) {
+                    uint32_t bit = (button == BTN_LEFT) ? 1u :
+                                   (button == BTN_MIDDLE) ? 2u : 4u;
+                    if (state == WL_POINTER_BUTTON_STATE_PRESSED)
+                        g_st.buttons |= bit;
+                    else
+                        g_st.buttons &= ~bit;
+                    if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
                         g_st.last_ev = 2u;
                         if (g_st.hover && bit == 1u) {
                             g_st.pressed = 1; g_st.clicks++;
@@ -896,23 +1084,60 @@ static int demo_main(void)
                     redraw = 1;
                     break;
                 }
+                case WL_POINTER_EV_AXIS:
+                case WL_POINTER_EV_AXIS_SOURCE:
+                case WL_POINTER_EV_AXIS_DISCRETE:
+                case WL_POINTER_EV_AXIS_STOP:
+                case WL_POINTER_EV_FRAME:
+                    g_axis_ev++;
+                    break;
                 default: break;
             }
-        } else if (iface == IF_KEYBOARD && op == 3u) {
-            uint32_t key = rd32(a + 8);
-            uint32_t state = rd32(a + 12);
-            if (state == 1u) {
-                g_st.last_key = key;
-                g_st.last_ev = 4u;
-                if (key == KEY_ESC) quit = 1;
+        } else if (iface == IF_KEYBOARD) {
+            g_keyboard_ev++;
+            if (op == WL_KEYBOARD_EV_KEYMAP) {
+                uint32_t size = rd32(a + 4u);
+                consume_keymap_fd(size);
+            } else if (op == WL_KEYBOARD_EV_KEY) {
+                uint32_t key = rd32(a + 8);
+                uint32_t state = rd32(a + 12);
+                if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+                    g_st.last_key = key;
+                    g_st.last_ev = 4u;
+                    if (key == KEY_ESC) quit = 1;
+                }
+                redraw = 1;
             }
-            redraw = 1;
-        } else if (iface == IF_XDG_TOPLEVEL && op == 1u) {
+        } else if (iface == IF_TOUCH) {
+            g_touch_ev++;
+            /* 多触点 ID：down/motion/up 的参数区携带 touch_id；frame/cancel 无参。 */
+            if (op == WL_TOUCH_EV_DOWN || op == WL_TOUCH_EV_UP ||
+                op == WL_TOUCH_EV_MOTION) {
+                (void)rd32(a + 4u);
+            }
+        } else if (iface == IF_OUTPUT) {
+            /* geometry / mode / scale / name / description / done 仅记录。 */
+        } else if (iface == IF_DECO && op == ZDECOR_EV_CONFIGURE) {
+            g_deco_cfg++;
+        } else if (iface == IF_XDG_TOPLEVEL && op == XDG_TOPLEVEL_EV_CLOSE) {
             quit = 1;
-        } else if (iface == IF_SEAT && op == 0u) {
+        } else if (iface == IF_SEAT && op == WL_SEAT_EV_CAPABILITIES) {
             uint32_t caps = rd32(a);
-            if (caps & 1u) { seat_get_pointer(fd, OBJ_POINTER); g_iface[OBJ_POINTER] = IF_POINTER; }
-            if (caps & 2u) { seat_get_keyboard(fd, OBJ_KEYBOARD); g_iface[OBJ_KEYBOARD] = IF_KEYBOARD; }
+            if (caps & WL_SEAT_CAP_POINTER) {
+                seat_get_pointer(fd, OBJ_POINTER);
+                g_iface[OBJ_POINTER] = IF_POINTER;
+            }
+            if (caps & WL_SEAT_CAP_KEYBOARD) {
+                seat_get_keyboard(fd, OBJ_KEYBOARD);
+                g_iface[OBJ_KEYBOARD] = IF_KEYBOARD;
+            }
+            if (caps & WL_SEAT_CAP_TOUCH) {
+                seat_get_touch(fd, OBJ_TOUCH);
+                g_iface[OBJ_TOUCH] = IF_TOUCH;
+            }
+        } else if (iface == IF_DISPLAY && op == WL_DISPLAY_EV_ERROR) {
+            g_errors++;
+            quit = 1;
         }
 
         if (redraw) {
@@ -923,6 +1148,7 @@ static int demo_main(void)
     }
 
     log_str("[wldemo] exit\n");
+    print_summary();
     (void)sx6(NR_close, (uint64_t)fd, 0, 0, 0, 0, 0);
     return 0;
 }

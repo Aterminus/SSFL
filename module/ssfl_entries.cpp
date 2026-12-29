@@ -11,17 +11,33 @@ inline uint64_t ssfl_errc(int64_t rc)
     return (uint64_t)rc;
 }
 
-uint64_t entry_fd_ok(uint64_t fd_raw)
+/* 当前进程是否 root（euid==0）；凭据桥接不可用时退回本地状态。 */
+static bool entry_cur_root(void)
+{
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return false;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
+    bool root = p && p->euid == 0u;
+    ssfl_unlock(fl);
+    return root;
+}
+
+/* 校验 fd 对应真实常规文件：返回 0 放行，否则负 errno。
+ * v1 VFS 直通后端、无页缓存，契约也未导出 journal/元数据冲刷接口。 */
+static int32_t entry_sync_fd(uint64_t fd_raw)
 {
     ssfl_fd_meta m;
     int32_t rc = ssfl_fd_snapshot((int32_t)fd_raw, &m);
-    if (rc < 0) return ssfl_errc(rc);
+    if (rc < 0) return rc;
+    if (m.kind != SSFL_VK_REAL) return -EINVAL;
     return 0;
 }
 
 uint64_t entry_msync(uint64_t addr, uint64_t len, uint64_t flags)
 {
     if (addr & 4095ull) return ssfl_errc(-EINVAL);
+    /* MS_ASYNC=1 MS_INVALIDATE=2 MS_SYNC=4 */
     if (flags & ~7ull) return ssfl_errc(-EINVAL);
     (void)len;
     return 0;
@@ -115,14 +131,26 @@ uint64_t entry_ioprio_set(uint64_t which, uint64_t who, uint64_t ioprio)
     } else {
         return ssfl_errc(-EINVAL);
     }
-    return 0;
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return ssfl_errc(-ESRCH);
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+    if (p) p->ioprio = (uint32_t)ioprio;
+    ssfl_unlock(fl);
+    return p ? 0 : ssfl_errc(-ENFILE);
 }
 
 uint64_t entry_ioprio_get(uint64_t which, uint64_t who)
 {
     (void)who;
     if (which < 1u || which > 3u) return ssfl_errc(-EINVAL);
-    return (2ull << 13) | 4ull;
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return ssfl_errc(-ESRCH);
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
+    uint32_t prio = p ? p->ioprio : ((2u << 13) | 4u);
+    ssfl_unlock(fl);
+    return prio;
 }
 
 uint64_t entry_preadv_impl(uint64_t fd, uint64_t iov_ptr, uint64_t iovcnt,
@@ -176,14 +204,19 @@ uint64_t entry_pwritev_impl(uint64_t fd, uint64_t iov_ptr, uint64_t iovcnt,
 uint64_t entry_seccomp(uint64_t op, uint64_t flags, uint64_t args)
 {
     (void)args;
-    if (op == 0) {
+    switch (op) {
+    case 0u: /* SECCOMP_SET_MODE_STRICT：兼容层无过滤模式，空操作放行 */
         if (flags != 0) return ssfl_errc(-EINVAL);
         return 0;
+    case 1u: /* SECCOMP_SET_MODE_FILTER：无 BPF 过滤挂载子系统 */
+        return ssfl_errc(-EOPNOTSUPP);
+    case 2u: /* SECCOMP_GET_ACTION_AVAIL：探测动作可用性，空操作成功 */
+        return 0;
+    case 3u: /* SECCOMP_GET_NOTIF_SIZES：通知尺寸探测，空操作成功 */
+        return 0;
+    default:
+        return ssfl_errc(-EINVAL);
     }
-    if (op == 1u || op == 2u) return ssfl_errc(-EOPNOTSUPP);
-    if (op == 3u) return 0; /* SECCOMP_GET_ACTION_AVAIL 探测 */
-    if (op == 4u) return 0; /* SECCOMP_GET_NOTIF_SIZES */
-    return ssfl_errc(-EINVAL);
 }
 
 uint64_t entry_futex_wake(uint64_t uaddr, uint64_t nr_wake, uint64_t flags,
@@ -297,8 +330,8 @@ SSFL_ENTRY(70, return ssfl_msgrcv_common(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(71, return ssfl_msgctl_common(a0, a1, a2);)
 SSFL_ENTRY(72, return ssfl_fcntl_common(a0, a1, a2);)
 SSFL_ENTRY(73, return ssfl_flock_common(a0, a1);)
-SSFL_ENTRY(74, return entry_fd_ok(a0);)
-SSFL_ENTRY(75, return entry_fd_ok(a0);)
+SSFL_ENTRY(74, { int32_t rc = entry_sync_fd(a0); return rc < 0 ? (uint64_t)(int64_t)rc : 0; })
+SSFL_ENTRY(75, { int32_t rc = entry_sync_fd(a0); return rc < 0 ? (uint64_t)(int64_t)rc : 0; })
 SSFL_ENTRY(76, return ssfl_truncate_common(a0, kAT_FDCWD, (int64_t)a1);)
 SSFL_ENTRY(77, return ssfl_ftruncate_common(a0, (int64_t)a1);)
 SSFL_ENTRY(78, return ssfl_getdents_old_common(a0, a1, a2);)
@@ -324,9 +357,9 @@ SSFL_ENTRY(97, return ssfl_getrlimit_common(a0, a1);)
 SSFL_ENTRY(98, return ssfl_getrusage_common(a0, a1);)
 SSFL_ENTRY(99, return ssfl_sysinfo_common(a0);)
 SSFL_ENTRY(100, return ssfl_times_common(a0);)
-SSFL_ENTRY(101, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(101, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(102, return ssfl_getuid_common();)
-SSFL_ENTRY(103, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(103, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(104, return ssfl_getgid_common();)
 SSFL_ENTRY(105, return ssfl_setuid_common(a0);)
 SSFL_ENTRY(106, return ssfl_setgid_common(a0);)
@@ -376,33 +409,33 @@ SSFL_ENTRY(149, return entry_mlock_range(a0, a1, 0);)
 SSFL_ENTRY(150, return entry_mlock_range(a0, a1, 0);)
 SSFL_ENTRY(151, return entry_mlockall(a0);)
 SSFL_ENTRY(152, return 0;)
-SSFL_ENTRY(153, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(154, return ssfl_errc(-EOPNOTSUPP);)
-SSFL_ENTRY(155, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(153, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
+SSFL_ENTRY(154, { if (a0 > 2u) return ssfl_errc(-EINVAL); return ssfl_errc(-EOPNOTSUPP); })
+SSFL_ENTRY(155, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(156, return ssfl_errc(-ENOSYS);)
 SSFL_ENTRY(157, return ssfl_prctl_common2(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(158, return ssfl_arch_prctl_common(a0, a1);)
 SSFL_ENTRY(159, return ssfl_adjtimex_common(a0);)
 SSFL_ENTRY(160, return ssfl_setrlimit_common(a0, a1);)
-SSFL_ENTRY(161, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(161, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(162, return 0;)
-SSFL_ENTRY(163, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(163, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(164, return ssfl_settimeofday_common(a0, a1);)
-SSFL_ENTRY(165, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(166, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(167, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(168, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(169, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(165, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
+SSFL_ENTRY(166, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
+SSFL_ENTRY(167, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
+SSFL_ENTRY(168, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
+SSFL_ENTRY(169, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(170, return ssfl_sethostname_common(a0, a1, false);)
 SSFL_ENTRY(171, return ssfl_sethostname_common(a0, a1, true);)
-SSFL_ENTRY(172, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(173, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(172, { if (a0 > 3u) return ssfl_errc(-EINVAL); return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM); })
+SSFL_ENTRY(173, { if (a0 > 65535u || a1 > 65535u || a0 + a1 > 65535u) return ssfl_errc(-EINVAL); return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM); })
 SSFL_ENTRY(174, return ssfl_errc(-ENOSYS);)
-SSFL_ENTRY(175, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(176, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(175, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
+SSFL_ENTRY(176, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(177, return ssfl_errc(-ENOSYS);)
 SSFL_ENTRY(178, return ssfl_errc(-ENOSYS);)
-SSFL_ENTRY(179, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(179, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(180, return ssfl_errc(-ENOSYS);)
 SSFL_ENTRY(181, return ssfl_errc(-ENOSYS);)
 SSFL_ENTRY(182, return ssfl_errc(-ENOSYS);)
@@ -410,7 +443,7 @@ SSFL_ENTRY(183, return ssfl_errc(-ENOSYS);)
 SSFL_ENTRY(184, return ssfl_errc(-ENOSYS);)
 SSFL_ENTRY(185, return ssfl_errc(-ENOSYS);)
 SSFL_ENTRY(186, return Schedule::this_thread() ? Schedule::this_thread()->id : 0u;)
-SSFL_ENTRY(187, return entry_fd_ok(a0);)
+SSFL_ENTRY(187, { int32_t rc = entry_sync_fd(a0); return rc < 0 ? (uint64_t)(int64_t)rc : 0; })
 SSFL_ENTRY(188, return ssfl_xattr_common(kAT_FDCWD, a0, a1, a2, a3, a4, 1, false);)
 SSFL_ENTRY(189, return ssfl_xattr_common(kAT_FDCWD, a0, a1, a2, a3, a4, 1, false);)
 SSFL_ENTRY(190, return ssfl_xattr_common(0, 0, a1, a2, a3, a4, 1, true);)
@@ -469,7 +502,7 @@ SSFL_ENTRY(242, return ssfl_mq_timedsend_common(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(243, return ssfl_mq_timedreceive_common(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(244, return ssfl_mq_notify_common(a0, a1);)
 SSFL_ENTRY(245, return ssfl_mq_getsetattr_common(a0, a1, a2);)
-SSFL_ENTRY(246, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(246, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(247, return ssfl_waitid_common(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(248, return ssfl_add_key_common(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(249, return ssfl_request_key_common(a0, a1, a2, a3);)
@@ -495,12 +528,12 @@ SSFL_ENTRY(268, return ssfl_fchmodat_common((int32_t)a0, a1, a2, 0);)
 SSFL_ENTRY(269, return ssfl_faccessat2_common((int32_t)a0, a1, a2, 0);)
 SSFL_ENTRY(270, return ssfl_select_common(a0, a1, a2, a3, a4, a5, true);)
 SSFL_ENTRY(271, return ssfl_ppoll_common(a0, a1, a2, a3, a4);)
-SSFL_ENTRY(272, return ssfl_errc(-EOPNOTSUPP);)
+SSFL_ENTRY(272, { if (a0 & ~0xfe020000u) return ssfl_errc(-EINVAL); return ssfl_errc(-EOPNOTSUPP); })
 SSFL_ENTRY(273, return entry_set_robust_list(a0, a1);)
 SSFL_ENTRY(274, return entry_get_robust_list(a0, a1, a2);)
 SSFL_ENTRY(275, return ssfl_splice_common(a0, a1, a2, a3, a4, a5);)
 SSFL_ENTRY(276, return ssfl_tee_common(a0, a1, a2, a3);)
-SSFL_ENTRY(277, return entry_fd_ok(a0);)
+SSFL_ENTRY(277, { if (a3 & ~7ull) return ssfl_errc(-EINVAL); int32_t rc = entry_sync_fd(a0); return rc < 0 ? (uint64_t)(int64_t)rc : 0; })
 SSFL_ENTRY(278, return ssfl_vmsplice_common(a0, a1, a2, a3);)
 SSFL_ENTRY(279, return ssfl_set_numa_stub(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(280, return ssfl_utimens_common(a1, (int32_t)a0, a2);)
@@ -521,30 +554,30 @@ SSFL_ENTRY(294, return ssfl_inotify_init_common(a0, true);)
 SSFL_ENTRY(295, return entry_preadv_impl(a0, a1, a2, (int64_t)a3, 0, false);)
 SSFL_ENTRY(296, return entry_pwritev_impl(a0, a1, a2, (int64_t)a3, 0, false);)
 SSFL_ENTRY(297, return ssfl_rt_tgsigqueueinfo_common(a0, a1, a2, a3);)
-SSFL_ENTRY(298, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(298, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(299, return ssfl_recvmmsg_common(a0, a1, a2, a3, a4);)
-SSFL_ENTRY(300, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(301, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(300, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
+SSFL_ENTRY(301, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(302, return ssfl_prlimit64_common(a0, a1, a2, a3);)
 SSFL_ENTRY(303, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(304, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(305, return ssfl_clock_adjtime_common(a0, a1);)
-SSFL_ENTRY(306, return entry_fd_ok(a0);)
+SSFL_ENTRY(306, { int32_t rc = entry_sync_fd(a0); return rc < 0 ? (uint64_t)(int64_t)rc : 0; })
 SSFL_ENTRY(307, return ssfl_sendmmsg_common(a0, a1, a2, a3);)
 SSFL_ENTRY(308, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(309, { uint32_t cpu = 0; thread_t *t = Schedule::this_thread(); if (t) cpu = t->cpu_num; if (a0 && !ssfl_copy_to_user(a0, &cpu, sizeof(cpu))) return ssfl_errc(-EFAULT); if (a1) { uint32_t node = 0; if (!ssfl_copy_to_user(a1, &node, sizeof(node))) return ssfl_errc(-EFAULT); } return 0; })
 SSFL_ENTRY(310, return ssfl_process_vm_common(a0, a1, a2, a3, a4, a5, false);)
 SSFL_ENTRY(311, return ssfl_process_vm_common(a0, a1, a2, a3, a4, a5, true);)
 SSFL_ENTRY(312, return ssfl_kcmp_common(a0, a1, a2, a3, a4);)
-SSFL_ENTRY(313, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(313, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(314, return ssfl_sched_attr_common(a0, a1, a2, true);)
 SSFL_ENTRY(315, return ssfl_sched_attr_common(a0, a1, a2, false);)
 SSFL_ENTRY(316, return ssfl_renameat2_common((int32_t)a0, a1, (int32_t)a2, a3, a4);)
 SSFL_ENTRY(317, return entry_seccomp(a0, a1, a2);)
 SSFL_ENTRY(318, return ssfl_getrandom_common(a0, a1, a2);)
 SSFL_ENTRY(319, return ssfl_memfd_create_common(a0, a1);)
-SSFL_ENTRY(320, return ssfl_errc(-EPERM);)
-SSFL_ENTRY(321, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(320, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
+SSFL_ENTRY(321, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(322, return ssfl_execveat_common(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(323, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(324, return ssfl_membarrier_common(a0, a1, a2);)
@@ -578,7 +611,7 @@ SSFL_ENTRY(439, return ssfl_faccessat2_common((int32_t)a0, a1, a2, a3);)
 SSFL_ENTRY(440, return ssfl_process_madvise_common(a0, a1, a2, a3, a4);)
 SSFL_ENTRY(441, return ssfl_epoll_wait_common(a0, a1, a2, a3, a4, a5, true, true);)
 SSFL_ENTRY(442, return ssfl_errc(-EOPNOTSUPP);)
-SSFL_ENTRY(443, return ssfl_errc(-EPERM);)
+SSFL_ENTRY(443, return entry_cur_root() ? ssfl_errc(-EOPNOTSUPP) : ssfl_errc(-EPERM);)
 SSFL_ENTRY(444, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(445, return ssfl_errc(-EOPNOTSUPP);)
 SSFL_ENTRY(446, return ssfl_errc(-EOPNOTSUPP);)
