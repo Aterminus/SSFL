@@ -51,6 +51,15 @@ make check
 
 主仓库的 `make kernel` 会在 `SSFL/Makefile` 存在时顺带执行这里的构建；干净检出没有 `SSFL/` 目录时自动跳过。`modules-saf` 打包时会把 `kernel/bin-x86_64/modules/*.ko` 全部收进 `modules.saf`。
 
+### CI
+
+`.github/workflows/ci.yml` 在 `push` 和 `pull_request` 时跑两个 job：
+
+- `audit`：单独用 `gcc -std=c11 -O2 -Wall -Wextra` 编译 `tools/ssfl_audit.c` 并运行清单审计，不依赖主仓库；
+- `kmod`：`git clone --depth 1` 主仓库 `SkylineSystem` 到 `$RUNNER_TEMP/SkylineSystem`，把当前 SSFL 检出拷进它的 `SSFL/` 目录，依次执行 `make check`（模块构建、重定位检查、清单审计）、`make -C gui all`（skygui / X11 / Wayland 五个静态 ELF）和 `tests/ssfl_probe.c` 的静态编译检查。
+
+QEMU 实机探针需要完整内核镜像与测试盘，不在 CI 内，按「验证」一节手动执行。
+
 ## 二维全局系统调用表
 
 内核在 `syscall_registry.cpp` 里维护 `g_eco_syscall_table[KMOD_ECO_MAX][KMOD_ECO_SYSCALL_MAX]`，16 行 eco、每行 512 个槽，行号就是进程描述符里的 `eco`。所有系统调用从 `syscall_handler` 进入 `KmodEcoDispatch(eco, frame)` 后按 `frame->rax` 查表，没有第二条分发路径。

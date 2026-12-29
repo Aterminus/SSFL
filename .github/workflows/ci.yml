@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: 2026 Yo-yo-ooo
+# SPDX-License-Identifier: MIT
+
+# SSFL 回归门禁（宿主 runner）：
+#   audit    纯 C11 审计工具独立编译运行，核对 373 项系统调用清单/头文件/入口/路由表
+#   kmod     拉取主仓库 SkylineSystem 作为 SS_BUILD_DIR，构建 ssfl_linux.ko 并跑
+#            重定位检查 + 清单审计；再构建 gui 静态 ELF、编译用户态探针
+# QEMU 实机探针（88 项 eco=1 用户态自检）需要完整内核镜像与磁盘，保留为手动门禁，
+# 见 README「验证」一节。
+name: SSFL CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build audit tool (pure C11)
+        run: |
+          mkdir -p obj
+          gcc -std=c11 -O2 -Wall -Wextra -o obj/ssfl_audit tools/ssfl_audit.c
+
+      - name: Syscall manifest audit
+        run: |
+          obj/ssfl_audit manifest/ssfl_syscalls.tsv include/ssfl_linux.h \
+            module/ssfl_entries.cpp module/ssfl_syscall_table.cpp
+
+  kmod:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout SkylineSystem host tree
+        run: |
+          git clone --depth 1 https://github.com/Yo-yo-ooo/SkylineSystem.git "$RUNNER_TEMP/SkylineSystem"
+
+      - name: Stage SSFL into host tree
+        run: |
+          mkdir -p "$RUNNER_TEMP/SkylineSystem/SSFL"
+          cp -a "$GITHUB_WORKSPACE/." "$RUNNER_TEMP/SkylineSystem/SSFL/"
+          rm -rf "$RUNNER_TEMP/SkylineSystem/SSFL/.git" "$RUNNER_TEMP/SkylineSystem/SSFL/obj"
+
+      - name: Build module + relocation check + manifest audit
+        run: make -C "$RUNNER_TEMP/SkylineSystem/SSFL" check
+
+      - name: Build gui static ELFs (skygui / X11 / Wayland)
+        run: make -C "$RUNNER_TEMP/SkylineSystem/SSFL/gui" all
+
+      - name: Compile user-space probe (eco=1 self-test)
+        run: |
+          gcc -nostdlib -static -no-pie -fno-stack-protector -fno-builtin -O2 \
+            -I "$RUNNER_TEMP/SkylineSystem/SSFL/include" \
+            -o "$RUNNER_TEMP/ssfl_probe" \
+            "$RUNNER_TEMP/SkylineSystem/SSFL/tests/ssfl_probe.c"
