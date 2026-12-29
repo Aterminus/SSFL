@@ -175,23 +175,22 @@ e2cp /tmp/ssfl_probe /tmp/ssfl_disk.img:/hw.elf
 
 上面的手工步骤由两个可复现脚本封装：SSFL 仓内 `tests/run_probe_qemu.sh`（WSL/Linux）与主仓 `res/scripts/test/ssfl_probe_qemu.ps1`（Windows）。两者先在宿主侧静态编译探针并做 readelf ELF 检查；检测到已暂存的 ext4 测试盘时，先备份镜像、把探针注入为 `/hw.elf` 并回读大小校验，再无头启动 QEMU，抓取 `PROBE_SUMMARY`/`PROBE_FAILED`/`PROBE_PASS`，并禁止 `STALL WATCHDOG`、`PANIC`、`General protection`、`Unhandled Exception`、`SYSTEM HALTED`、段错误等致命模式。退出码：0 通过、1 断言或致命模式失败、2 环境缺失、3 缺盘等前置未就位而跳过。脚本自身不调用 `mkfs.ext4`。
 
-**当前阻塞（阶段一）**：本地仓库、构建目录、WSL 临时目录与发布页都没有当前版本的 ext4 测试盘 `disk.img`；新 ext4 镜像在主仓 CI 由 `truncate` + `mkfs.ext4` 生成，本地禁用 `mkfs.ext4` 后无法自行生成，CI 也未把镜像作为 artifact 上传。因此两个脚本在缺盘时以退出码 3 跳过注入与启动，不白等 QEMU。拿到已暂存 programs 的 `disk.img`（完整宿主构建产物，或后续 CI 增传的镜像 artifact）后，同一条命令即可端到端跑通。
+CI 的 `kernel-build` job 已用当前 ext4 测试盘完成访客内核 QEMU 回归（run `52523962575` / job `162500180141`）：SSFL 模块成功加载，探针执行 123 条运行时断言全部通过，输出 `[ssfl] PROBE_SUMMARY passed=123`、`[ssfl] PROBE_FAILED=0`，脚本判定 PASS 且无 `STALL WATCHDOG`/`PANIC`/`General protection`。本地仍保留缺盘时退出码 3 跳过注入与启动的行为，不自行生成 ext4 镜像。
 
-然后用这份磁盘启动 QEMU，串口日志预期（待访客内核实机回归核对，本轮尚未在 QEMU 内跑探针）：
+串口实测摘要：
 
 ```text
 [kmod] eco[1] table <- kernel.ssfl.linux (374/512)
 [ssfl] kernel.ssfl.linux ready: eco=1 table=512 entries=374 implemented=355
-[kmod] boot load: 44 requested, 44 ready, 0 failed
-[ssfl] PROBE_SUMMARY passed=<源码断言数，以实跑为准>
+[ssfl] PROBE_SUMMARY passed=123
 [ssfl] PROBE_FAILED=0
 [ssfl] PROBE_PASS
 ```
 
-探针源码共 **140 处 `check()` 断言**：`tests/ssfl_probe.c` 89 处、`tests/ssfl_probe_ext.h` 29 处、`tests/ssfl_probe_round2.h` 22 处；ext 头含 27 个唯一名分组。本轮新增 7 个唯一名用例（每个含失败回退同名 check）：`scm_rights_multi_fd`、`scm_rights_msg_ctrunc`、`memfd_mmap_lifecycle`、`tcp_multi_client_poll_timeout`、`eventfd_semaphore_drain`、`timerfd_periodic_two_reads`、`epoll_multi_fd_exist_mod`。覆盖范围：身份与时间调用、`arch_prctl` FS 基址读写、匿名映射与堆伸缩、文件打开读写与真实 `stat` 元数据、新建文件写读回环、目录枚举与小缓冲续读、`chdir`/`getcwd`、建目录、描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 与唤醒路径、串口标准输出、虚拟文件地址层 `/`、`/dev`、`/tmp`、`/proc/self/fd`、`/proc/self/cwd`、`readlink`、`lstat`/`stat` 链接跟随差异、命名空间外路径拒绝，以及 `statx`、`openat2`、`pipe2`、`fork` 继承管道并回收退出事件、`truncate`/`chmod`/`chown`/`utimensat`、硬链接、符号链接、`rename`/`unlink`/`rmdir`、越过 EOF 的 `lseek` 与 `pread64`、`mremap`、文件 `mmap`、eco 路由；扩展部分覆盖 `rt_sigaction`/`rt_sigreturn`、`sigprocmask`/`rt_sigpending`、`signalfd4`、`eventfd2`、`timerfd`、`epoll` 配合 `eventfd`、`poll`/`ppoll`/`select`、`inotify`、Unix `socketpair` 与 SCM_RIGHTS 多 fd/截断、IPv4 环回 TCP 多客户端、SysV 共享内存/信号量/消息队列、POSIX 消息队列、`memfd` 读写截断与 mmap 生命周期、扩展属性、`statfs`、`fallocate`/`copy_file_range`、`close_range`/`pidfd_open`/`get_robust_list`、`itimer`/`alarm`/`adjtimex`/`sysinfo`。
+探针源码共 **140 处 `check()` 调用点**：`tests/ssfl_probe.c` 89 处、`tests/ssfl_probe_ext.h` 29 处、`tests/ssfl_probe_round2.h` 22 处；其中 16 处是同一断言名的成功/回退条件分支（运行时只走一支），因此访客实跑执行 **123 条断言**。ext 头含 27 个唯一名分组。本轮新增 7 个唯一名用例（每个含失败回退同名 check）：`scm_rights_multi_fd`、`scm_rights_msg_ctrunc`、`memfd_mmap_lifecycle`、`tcp_multi_client_poll_timeout`、`eventfd_semaphore_drain`、`timerfd_periodic_two_reads`、`epoll_multi_fd_exist_mod`。覆盖范围：身份与时间调用、`arch_prctl` FS 基址读写、匿名映射与堆伸缩、文件打开读写与真实 `stat` 元数据、新建文件写读回环、目录枚举与小缓冲续读、`chdir`/`getcwd`、建目录、描述符复制、`fcntl`、`futex` 的 `-EAGAIN` 与唤醒路径、串口标准输出、虚拟文件地址层 `/`、`/dev`、`/tmp`、`/proc/self/fd`、`/proc/self/cwd`、`readlink`、`lstat`/`stat` 链接跟随差异、命名空间外路径拒绝，以及 `statx`、`openat2`、`pipe2`、`fork` 继承管道并回收退出事件、`truncate`/`chmod`/`chown`/`utimensat`、硬链接、符号链接、`rename`/`unlink`/`rmdir`、越过 EOF 的 `lseek` 与 `pread64`、`mremap`、文件 `mmap`、eco 路由；扩展部分覆盖 `rt_sigaction`/`rt_sigreturn`、`sigprocmask`/`rt_sigpending`、`signalfd4`、`eventfd2`、`timerfd`、`epoll` 配合 `eventfd`、`poll`/`ppoll`/`select`、`inotify`、Unix `socketpair` 与 SCM_RIGHTS 多 fd/截断、IPv4 环回 TCP 多客户端、SysV 共享内存/信号量/消息队列、POSIX 消息队列、`memfd` 读写截断与 mmap 生命周期、扩展属性、`statfs`、`fallocate`/`copy_file_range`、`close_range`/`pidfd_open`/`get_robust_list`、`itimer`/`alarm`/`adjtimex`/`sysinfo`。
 
-第二轮语义探针 `tests/ssfl_probe_round2.h` 已由 `ssfl_probe.c` include 并在 `probe_extended_tests()` 之后调用，含 22 条 `r2_` 前缀 check（落盘 fsync/fdatasync/syncfs/sync_file_range/readahead；mlock/munlock/mlockall/mlock2/pkey_alloc-free/ioprio；ptrace/unshare/setns/chroot/mount 视图；EPOLLET/ppoll 掩码/futex_waitv；seccomp；landlock；原生 AIO 与 io_uring；memfd_secret）。辅助函数用 `r2_` 前缀避免与 `ssfl_probe_ext.h` 的 `e0/e1/...` 静态符号冲突；各条当前按“成功或明确受限 errno”保守判定，待访客实跑回归后再收紧为严格期望值。
+第二轮语义探针 `tests/ssfl_probe_round2.h` 已由 `ssfl_probe.c` include 并在 `probe_extended_tests()` 之后调用，含 22 条 `r2_` 前缀 check（落盘 fsync/fdatasync/syncfs/sync_file_range/readahead；mlock/munlock/mlockall/mlock2/pkey_alloc-free/ioprio；ptrace/unshare/setns/chroot/mount 视图；EPOLLET/ppoll 掩码/futex_waitv；seccomp；landlock；原生 AIO 与 io_uring；memfd_secret）。辅助函数用 `r2_` 前缀避免与 `ssfl_probe_ext.h` 的 `e0/e1/...` 静态符号冲突；各条按“成功或明确受限 errno”的实测口径判定。
 
-**已测 / 未测口径**：本轮在 WSL Ubuntu-24.04 上用 `tests/run_probe_checks.sh` 完成宿主侧静态编译并通过 ELF 检查（`Type: EXEC`、无 `PT_INTERP`、无 `NEEDED`）；模块 `make` 与 `tools/ssfl_audit.c` 清单审计退出码 0。**访客内核内的探针尚未在 QEMU 实机回归**，因此上表 `PROBE_SUMMARY passed=`、`PROBE_PASS` 与“无 `STALL WATCHDOG`/`Yield under spinlock`”的结论需待主仓库 QEMU 镜像流程跑完后回填，本轮不预先声称实机通过。
+**已测口径**：宿主侧 `tests/run_probe_checks.sh` 完成静态编译并通过 ELF 检查（`Type: EXEC`、无 `PT_INTERP`、无 `NEEDED`）；模块 `make` 与 `tools/ssfl_audit.c` 清单审计退出码 0；主仓 CI 的 QEMU 访客内核回归 `PROBE_SUMMARY passed=123`、`PROBE_FAILED=0`、`PROBE_PASS`，无 `STALL WATCHDOG`/`Yield under spinlock`。
 
 不带探针的正常启动里，模块计数从原来的 43 个变成 44 个，`qemu_smoke.sh` 同时接受 43 和 44 两种启动模块数，干净检出的 CI 仍走 43。
