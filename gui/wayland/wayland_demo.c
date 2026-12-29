@@ -292,7 +292,7 @@ static void text(int x, int y, const char *s, uint32_t fg)
     int cx = x;
     for (const char *p = s; *p; p++, cx += 6) {
         uint32_t code = (uint32_t)(unsigned char)*p;
-        const uint8_t *g = (code < 128u) ? g_font[code] : g_font[0];
+        const uint8_t *g = (code >= 32u && code < 127u) ? g_font[code - 32u] : g_font[0];
         for (int row = 0; row < 8; row++) {
             uint8_t bits = g[row];
             for (int col = 0; col < 5; col++)
