@@ -636,15 +636,15 @@ static uint64_t landlock_create(uint64_t attr, uint64_t size, uint64_t flags)
     int32_t pid = ssfl_cur_pid();
     if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
     if (flags != 0u) return (uint64_t)(int64_t)-EINVAL;
-    uint32_t access_fs = 0;
+    uint64_t access_fs_raw = 0;
     if (attr) {
         if (size < 8u) return (uint64_t)(int64_t)-EINVAL;
-        if (!ssfl_copy_from_user(&access_fs, attr, 8u))
+        if (!ssfl_copy_from_user(&access_fs_raw, attr, 8u))
             return (uint64_t)(int64_t)-EFAULT;
     }
     uint64_t fl = ssfl_lock();
     int32_t id = ll_ruleset_alloc(pid);
-    if (id >= 0) g_ll_sets[id].access_fs = access_fs;
+    if (id >= 0) g_ll_sets[id].access_fs = (uint32_t)access_fs_raw;
     ssfl_unlock(fl);
     if (id < 0) return (uint64_t)(int64_t)id;
     /* 规则集挂本地 fd；obj_id=规则集号。 */

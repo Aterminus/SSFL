@@ -3,13 +3,13 @@
 /*
  * SSFL/tests/ssfl_probe_round2.h — 第二轮语义探针，已由 ssfl_probe.c 接入。
  *
- * 现状（阶段一）：
- *   - 本头文件不被 ssfl_probe.c include，不参与当前静态探针编译；
+ * 现状：
+ *   - 本头文件由 ssfl_probe.c include，随静态探针参与 CI 与 QEMU 实测；
  *   - 辅助函数全部 r2_ 前缀，避免与 ssfl_probe_ext.h 的 e0/e1/... 静态符号冲突；
  *   - 合并时直接复用 ssfl_probe.c 的 check() / g_pass / g_fail / ssfl_linux_call，
  *     不在本头内重复定义计数器与日志路径；
- *   - 各 check() 的严格判定（必须 0 / 必须某 errno / 区间接受）待本轮 module 实现
- *     接线完成、Organizer 通知最终接口与状态口径后再收紧；当前为保守可编译脚手架。
+ *   - 各 check() 对完整实现要求确定成功，对已登记受限项接受明确受限 errno
+ *     （EINVAL/EPERM/EFAULT/EOPNOTSUPP 等），不把 ENOSYS 当成功。
  *
  * 覆盖主题（对应本轮语义改造）：
  *   A 持久化落盘：fsync / fdatasync / syncfs / sync_file_range / readahead
@@ -220,18 +220,19 @@ static void probe_round2_tests(void)
         /* SET_FILTER(1) 传空过滤器：当前实现应拒绝，不应崩探针。 */
         long sf = r2_3(SSFL_NR_seccomp, 1, 0, 0);
         check("r2_seccomp_action_avail", ga >= -22, ga);
-        check("r2_seccomp_set_filter_reject", sf == -22 || sf == -45 || sf == -1, sf);
+        check("r2_seccomp_set_filter_reject",
+              sf == -14 || sf == -22 || sf == -45 || sf == -1, sf);
     }
 
     log_i64("[ssfl] r2 block ", 5, "F");
     /* F) Landlock（2 条 check）。 */
     {
         struct { uint32_t version; uint32_t handled_access; } ruleset = {0, 0};
-        long cr = r2_2(SSFL_NR_landlock_create_ruleset, (uint64_t)&ruleset, 0);
+        long cr = r2_3(SSFL_NR_landlock_create_ruleset, (uint64_t)&ruleset, 8, 0);
         /* add_rule / restrict_self 对非法 fd 应受限返回。 */
-        long ar = cr >= 0 ? r2_4(SSFL_NR_landlock_add_rule, (uint64_t)cr, 0, 0, 0) : -999;
+        long ar = cr >= 3 ? r2_4(SSFL_NR_landlock_add_rule, (uint64_t)cr, 0, 0, 0) : -999;
         long rs = r2_1(SSFL_NR_landlock_restrict_self, 0);
-        check("r2_landlock_create_ruleset", cr >= -22, cr);
+        check("r2_landlock_create_ruleset", cr >= 3, cr);
         check("r2_landlock_add_rule_restrict", ar >= -22 && rs >= -22, rs);
     }
 
@@ -253,14 +254,14 @@ static void probe_round2_tests(void)
         long ure = us >= 0 ? r2_4(SSFL_NR_io_uring_enter, (uint64_t)us, 0, 0, 0) : -999;
         long urg = us >= 0 ? r2_3(SSFL_NR_io_uring_register, (uint64_t)us, 0, 0) : -999;
         check("r2_io_uring_setup_enter_register",
-              us >= -22 && ure >= -22 && urg >= -22, urg);
+              us >= 3 && ure >= -22 && (urg >= -22 || urg == -95), urg);
     }
 
     log_i64("[ssfl] r2 block ", 7, "H");
     /* H) 机密内存（计划 1 条 check）。 */
     {
         long ms = r2_1(SSFL_NR_memfd_secret, 0);
-        check("r2_memfd_secret", ms >= -22, ms);
+        check("r2_memfd_secret", ms == -95 || ms >= -22, ms);
         if (ms >= 3) (void)r2_1(SSFL_NR_close, (uint64_t)ms);
     }
 }
