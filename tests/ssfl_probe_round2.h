@@ -159,7 +159,7 @@ static void probe_round2_tests(void)
         long ep = r2_1(SSFL_NR_epoll_create1, 0x800u);
         long ef = r2_2(SSFL_NR_eventfd2, 0, 0x800u);
         struct { uint32_t events; uint64_t data; } __attribute__((packed)) ev;
-        ev.events = 1 | 8; ev.data = 0x7777;
+        ev.events = 1 | (1u << 31); ev.data = 0x7777; /* EPOLLIN | EPOLLET */
         long ctl = (ep >= 3 && ef >= 3) ?
             r2_4(SSFL_NR_epoll_ctl, (uint64_t)ep, 1, (uint64_t)ef, (uint64_t)&ev) : -999;
         uint64_t one = 1;
@@ -215,8 +215,8 @@ static void probe_round2_tests(void)
     /* E) seccomp 过滤（计划 2 条 check）。 */
     {
         /* SECCOMP_GET_ACTION_AVAIL(2)：查询 SECCOMP_RET_ALLOW(0x7fff0000)。 */
-        uint32_t avail = 0;
-        long ga = r2_3(SSFL_NR_seccomp, 2, (uint64_t)0x7fff0000u, (uint64_t)&avail);
+        uint32_t avail = 0x7fff0000u;
+        long ga = r2_3(SSFL_NR_seccomp, 2, 0, (uint64_t)&avail);
         /* SET_FILTER(1) 传空过滤器：当前实现应拒绝，不应崩探针。 */
         long sf = r2_3(SSFL_NR_seccomp, 1, 0, 0);
         check("r2_seccomp_action_avail", ga >= -22, ga);

@@ -76,17 +76,17 @@ struct ext_epoll_event { uint32_t events; uint64_t data; } __attribute__((packed
 struct ext_sysinfo { long uptime; unsigned long loads[3]; unsigned long totalram, freeram, sharedram, bufferram, totalswap, freeswap; uint16_t procs; uint16_t pad; unsigned long totalhigh, freehigh; uint32_t mem_unit; char tail[0]; };
 struct ext_timex {
     uint32_t modes;
-    int32_t offset, freq, maxerror, esterror;
+    int64_t offset, freq, maxerror, esterror;
     int32_t status;
-    int32_t constant, precision, tolerance;
+    int64_t constant, precision, tolerance;
     int64_t time_sec, time_usec;
     int64_t tick, ppsfreq, jitter;
     int32_t shift;
-    int64_t stabil;
-    int32_t jitcnt, calcnt, errcnt, stbcnt;
+    int64_t stabil, jitcnt, calcnt, errcnt, stbcnt;
     int32_t tai;
     int32_t pad[11];
 };
+_Static_assert(sizeof(struct ext_timex) == 208u, "linux timex layout");
 
 static void probe_extended_tests(void)
 {

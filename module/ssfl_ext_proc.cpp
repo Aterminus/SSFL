@@ -383,10 +383,13 @@ uint64_t ext_unshare(uint64_t flags)
 
 uint64_t ext_setns(uint64_t fd_raw, uint64_t nstype)
 {
-    (void)nstype;
+    if (nstype & ~kUnshareKnown) return (uint64_t)(int64_t)-EINVAL;
+    ssfl_fd_meta m;
+    int32_t rc = ssfl_fd_snapshot((int32_t)fd_raw, &m);
+    if (rc < 0) return (uint64_t)(int64_t)rc;
     /* SSFL fd 表没有命名空间对象类型；pidfd 只描述进程，不是命名空间句柄，
-     * 因此无法把当前进程并入另一进程的命名空间。 */
-    (void)fd_raw;
+     * 因此合法 fd 也无法把当前进程并入另一进程的命名空间。 */
+    (void)m;
     return (uint64_t)(int64_t)-EOPNOTSUPP;
 }
 

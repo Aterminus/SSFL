@@ -586,6 +586,7 @@ static uint64_t seccomp_dispatch(uint64_t op, uint64_t flags, uint64_t args)
         return 0;
     }
     case K_SECCOMP_GET_ACTION_AVAIL: {
+        if (flags != 0u) return (uint64_t)(int64_t)-EINVAL;
         if (!args) return (uint64_t)(int64_t)-EFAULT;
         uint32_t action = 0;
         if (!ssfl_copy_from_user(&action, args, 4u))

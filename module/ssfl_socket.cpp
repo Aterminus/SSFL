@@ -1398,11 +1398,11 @@ uint64_t ssfl_recvmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
     uint32_t out_controllen = 0;
     uint32_t msg_flags = 0;
     if (have_anc && control) {
-        uint32_t need = cmsg_space(4u * (uint32_t)batch.count);
+        uint32_t need = cmsg_space((uint32_t)batch.count);
         if (controllen >= need) {
             uint8_t cmsg[kCmsgBufMax];
             ssfl_memset(cmsg, 0, need);
-            uint64_t clen = cmsg_len(4u * (uint32_t)batch.count);
+            uint64_t clen = cmsg_len((uint32_t)batch.count);
             uint32_t level = kSolSocket;
             uint32_t ctype = kScmRights;
             ssfl_memcpy(cmsg + 0, &clen, 8u);
