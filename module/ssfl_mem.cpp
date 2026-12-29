@@ -9,6 +9,17 @@ static void ssfl_unmap_overlap(pagemap_t *pm, uint64_t addr, uint64_t length);
 
 constexpr uint32_t kMemfdLocalMaxPages = 256u; /* kMemfdMaxSize/4096，与 fs_extra 对齐 */
 
+/* Linux mmap prot/flags 位校验掩码。PROT_* 来自 vmm.h；GROWSDOWN/GROWSUP
+ * 是栈增长提示位，本兼容层不据此调整 VMA。MAP_* 已知位含 SHARED/PRIVATE/
+ * FIXED/ANONYMOUS 及常用栈、预留、巨页提示位。 */
+constexpr uint64_t kProtMask = PROT_READ | PROT_WRITE | PROT_EXEC |
+                               0x01000000ull | 0x02000000ull;
+constexpr uint64_t kMapKnown = 0x03ull | kMapFixed | kMapAnonymous | 0x00100ull |
+                               0x4000ull | 0x8000ull | 0x20000ull | 0x40000ull |
+                               0x80000ull | 0x100000ull;
+constexpr uint64_t kRemapMayMove = 1ull;
+constexpr uint64_t kRemapFixed = 2ull;
+
 /* memfd mmap：把对象后备的同一批物理帧直接映射进当前地址空间，
  * 客户端/服务端映射同一批帧，写入对双方实时可见。帧的共享引用由
  * RefSharedPhys 挂载；munmap/进程退出 CleanPM 经 VMM_SHARED_BIT 走
@@ -114,8 +125,9 @@ static void ssfl_zero_user(uint64_t addr, uint64_t length)
 uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
                                  uint64_t flags, uint64_t fd, uint64_t offset)
 {
-    (void)prot;
     if (length == 0) return (uint64_t)(int64_t)-EINVAL;
+    if (prot & ~kProtMask) return (uint64_t)(int64_t)-EINVAL;
+    if (flags & ~kMapKnown) return (uint64_t)(int64_t)-EINVAL;
     bool fixed = (flags & kMapFixed) != 0;
     if ((offset & 4095u) != 0 || offset + length < offset)
         return (uint64_t)(int64_t)-EINVAL;
@@ -223,7 +235,9 @@ uint64_t ssfl_mremap_common(uint64_t old_addr, uint64_t old_size,
                                    uint64_t new_size, uint64_t flags,
                                    uint64_t new_addr)
 {
-    (void)flags; (void)new_addr;
+    if (flags & ~(kRemapMayMove | kRemapFixed)) return (uint64_t)(int64_t)-EINVAL;
+    if ((flags & kRemapFixed) != 0 && (new_addr & 4095u) != 0)
+        return (uint64_t)(int64_t)-EINVAL;
     if (old_size == 0 || new_size == 0) return (uint64_t)(int64_t)-EINVAL;
     if ((old_addr & 4095u) != 0) return (uint64_t)(int64_t)-EINVAL;
     uint64_t old_pages = (old_size + 4095u) / 4096u;
@@ -241,6 +255,8 @@ uint64_t ssfl_mremap_common(uint64_t old_addr, uint64_t old_size,
         }
         return old_addr;
     }
+    /* 扩容必须搬迁；未带 MREMAP_MAYMOVE 时 Linux 拒绝搬迁。 */
+    if ((flags & kRemapMayMove) == 0) return (uint64_t)(int64_t)-ENOMEM;
     uint64_t ret = (uint64_t)VMM::Alloc(pm, new_pages, true);
     if (!ret) return (uint64_t)(int64_t)-ENOMEM;
     spinlock_lock(&pm->vma_lock);
@@ -289,7 +305,7 @@ uint64_t ssfl_munmap_common(uint64_t addr, uint64_t length)
 
 uint64_t ssfl_mprotect_common(uint64_t addr, uint64_t len, uint64_t prot)
 {
-    (void)prot;
+    if (prot & ~kProtMask) return (uint64_t)(int64_t)-EINVAL;
     if (len == 0) return 0;
     if (addr & 4095u) return (uint64_t)(int64_t)-EINVAL;
     if (addr + len < addr) return (uint64_t)(int64_t)-EINVAL;
@@ -299,7 +315,9 @@ uint64_t ssfl_mprotect_common(uint64_t addr, uint64_t len, uint64_t prot)
     vma_region_t *r = VMM::VMA::FindRegion(pm, addr);
     spinlock_unlock(&pm->vma_lock);
     if (!r) return (uint64_t)(int64_t)-ENOMEM;
-    /* 现有 VMM 没有跨模块的页级改属性导出；语义上接受并保持 RW 映射。 */
+    /* 现有 VMM 未导出跨模块页级改属性接口：prot 位已校验，映射保持 RW；
+     * 硬件级权限收紧需要内核导出 PTE 重映射接口后落地。pkey 权限校验在
+     * ssfl_ext_async.cpp 的 pkey_mprotect 路径完成。 */
     return 0;
 }
 

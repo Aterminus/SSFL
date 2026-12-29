@@ -863,4 +863,32 @@ uint64_t ssfl_fadvise_common(uint64_t fd, uint64_t off, uint64_t len,
 uint64_t ssfl_ustat_common(uint64_t dev, uint64_t ubuf);
 uint64_t ssfl_sched_priority_max_common(uint64_t policy);
 uint64_t ssfl_sched_priority_min_common(uint64_t policy);
+
+/* ---- 扩展系统调用分派与生命周期钩子（ssfl_ext_*.cpp） ---- */
+extern "C" uint64_t ssfl_ext_io_dispatch(uint32_t nr, uint64_t a0, uint64_t a1,
+                                         uint64_t a2, uint64_t a3, uint64_t a4,
+                                         uint64_t a5);
+extern "C" uint64_t ssfl_ext_proc_dispatch(uint32_t nr, uint64_t a0, uint64_t a1,
+                                           uint64_t a2, uint64_t a3, uint64_t a4,
+                                           uint64_t a5);
+extern "C" uint64_t ssfl_ext_ipc_dispatch(uint32_t nr, uint64_t a0, uint64_t a1,
+                                          uint64_t a2, uint64_t a3, uint64_t a4,
+                                          uint64_t a5);
+extern "C" uint64_t ssfl_ext_sec_dispatch(uint32_t nr, uint64_t a0, uint64_t a1,
+                                          uint64_t a2, uint64_t a3, uint64_t a4,
+                                          uint64_t a5);
+extern "C" uint64_t ssfl_ext_ctrl_dispatch(uint32_t nr, uint64_t a0, uint64_t a1,
+                                           uint64_t a2, uint64_t a3, uint64_t a4,
+                                           uint64_t a5);
+extern "C" uint64_t ssfl_ext_async_dispatch(uint32_t nr, uint64_t a0, uint64_t a1,
+                                            uint64_t a2, uint64_t a3, uint64_t a4,
+                                            uint64_t a5);
+extern "C" int64_t ssfl_ext_sec_check(uint32_t nr, uint64_t a0, uint64_t a1,
+                                      uint64_t a2, uint64_t a3, uint64_t a4,
+                                      uint64_t a5);
+extern "C" void ssfl_ext_sec_release_pid(int32_t pid);
+extern "C" int32_t ssfl_ext_sec_landlock_check(const char *vpath, uint32_t want);
+extern "C" void ssfl_ext_ctrl_on_exit(int32_t pid);
+extern "C" void ssfl_ext_ctrl_on_fork(int32_t child, int32_t parent);
+extern "C" void ssfl_ext_async_release_pid(int32_t pid);
 #endif

@@ -119,6 +119,7 @@ static int starts_with(const char *a, const char *b)
 }
 
 #include "ssfl_probe_ext.h"
+#include "ssfl_probe_round2.h"
 
 /* 枚举目录：want 非空时检查是否出现指定名字；entries_out 返回总项数。 */
 static int dir_scan(const char *path, const char *want, int *entries_out)
@@ -865,6 +866,7 @@ static int run(void)
     }
 
     probe_extended_tests();
+    probe_round2_tests();
 
     /* eco=1 下 fork 出的子进程继承行号，直接调用 Linux 低号 getpid/fork/
        wait4/exit；孙进程同样继承 eco=1。父进程也在 eco=1 下 wait4 回收。 */

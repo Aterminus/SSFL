@@ -70,7 +70,68 @@ struct ssfl_epitem {
     int32_t fd;
     uint32_t events;
     uint64_t data;
+    uint8_t notified; /* ET：已上报过一次，待下一边沿清除 */
 };
+
+/* 阻塞等待期间的信号掩码上下文：进入时临时替换阻塞集，返回前恢复。 */
+struct ssfl_sigwait_ctx {
+    uint64_t old_blocked;
+    bool active;
+};
+
+static int32_t ssfl_sigctx_begin(uint64_t mask_arg, uint64_t sigsetsize,
+                                bool argpack, ssfl_sigwait_ctx *ctx)
+{
+    ctx->active = false;
+    if (mask_arg == 0) return 0;
+    uint64_t set = 0;
+    uint64_t len = sigsetsize;
+    if (argpack) {
+        uint64_t setp = 0, slen = 0;
+        if (!ssfl_copy_from_user(&setp, mask_arg, 8u)) return -EFAULT;
+        if (!ssfl_copy_from_user(&slen, mask_arg + 8u, 8u)) return -EFAULT;
+        len = slen;
+        if (setp == 0) return 0;
+        if (!ssfl_copy_from_user(&set, setp, 8u)) return -EFAULT;
+    } else {
+        if (!ssfl_copy_from_user(&set, mask_arg, 8u)) return -EFAULT;
+    }
+    if (len != 8u) return -EINVAL;
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return -ESRCH;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
+    if (!p) { ssfl_unlock(fl); return -ESRCH; }
+    ctx->old_blocked = p->sig_blocked;
+    p->sig_blocked = set | kSigUnblockable;
+    ctx->active = true;
+    ssfl_unlock(fl);
+    return 0;
+}
+
+static void ssfl_sigctx_end(ssfl_sigwait_ctx *ctx)
+{
+    if (!ctx->active) return;
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
+    if (p) p->sig_blocked = ctx->old_blocked;
+    ssfl_unlock(fl);
+    ctx->active = false;
+}
+
+/* 存在未阻塞的待决信号时返回 true：等待循环据此退出并回 EINTR。 */
+static bool ssfl_wait_pending(void)
+{
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return false;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
+    bool intr = p && (p->sig_pending & ~p->sig_blocked & ~kSigUnblockable) != 0;
+    ssfl_unlock(fl);
+    return intr;
+}
 
 struct ssfl_epoll_obj {
     int32_t used;
@@ -238,6 +299,7 @@ uint64_t eventfd_read_impl(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count)
                         (o->flags & kEfdNonblock) != 0;
         ssfl_unlock(fl);
         if (nonblock) return (uint64_t)(int64_t)-EAGAIN;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -264,6 +326,7 @@ uint64_t eventfd_write_impl(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count
                         (o->flags & kEfdNonblock) != 0;
         ssfl_unlock(fl);
         if (nonblock) return (uint64_t)(int64_t)-EAGAIN;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -362,6 +425,7 @@ uint64_t timerfd_read_impl(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count)
                         (o->flags & kTfdNonblock) != 0;
         ssfl_unlock(fl);
         if (nonblock) return (uint64_t)(int64_t)-EAGAIN;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -534,10 +598,12 @@ uint64_t epoll_ctl_impl(uint64_t epfd, uint64_t op, uint64_t fd, uint64_t evptr)
         eo->items[freei].fd = (int32_t)fd;
         eo->items[freei].events = events;
         eo->items[freei].data = data;
+        eo->items[freei].notified = 0;
     } else if (op == kEpollCtlMod) {
         if (found < 0) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENOENT; }
         eo->items[found].events = events;
         eo->items[found].data = data;
+        eo->items[found].notified = 0;
     } else {
         if (found < 0) { ssfl_unlock(fl); return (uint64_t)(int64_t)-ENOENT; }
         eo->items[found].used = 0;
@@ -557,16 +623,26 @@ uint64_t epoll_wait_impl(uint64_t epfd, uint64_t events, uint64_t max,
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (em.kind != SSFL_VK_EPOLL) return (uint64_t)(int64_t)-EINVAL;
     if (em.obj_id < 0 || em.obj_id >= kMaxEpoll) return (uint64_t)(int64_t)-EBADF;
-    (void)has_sigmask; (void)sigmask; (void)sigsetsize;
+    /* epoll_pwait/pwait2：等待期间临时替换信号掩码，返回前恢复。 */
+    ssfl_sigwait_ctx sigctx;
+    sigctx.active = false;
+    if (has_sigmask) {
+        int32_t mrc = ssfl_sigctx_begin(sigmask, sigsetsize, false, &sigctx);
+        if (mrc < 0) return (uint64_t)(int64_t)mrc;
+    }
     int64_t timeout_ms = (int64_t)timeout;
     if (use_timespec) {
         if (timeout == 0 || timeout == (uint64_t)-1) timeout_ms = -1;
         else {
             ssfl_timespec ts;
-            if (!ssfl_copy_from_user(&ts, timeout, sizeof(ts)))
+            if (!ssfl_copy_from_user(&ts, timeout, sizeof(ts))) {
+                ssfl_sigctx_end(&sigctx);
                 return (uint64_t)(int64_t)-EFAULT;
-            if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000ll)
+            }
+            if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000ll) {
+                ssfl_sigctx_end(&sigctx);
                 return (uint64_t)(int64_t)-EINVAL;
+            }
             timeout_ms = ts.tv_sec * 1000ll + ts.tv_nsec / 1000000ll;
             if (ts.tv_sec > 0 && timeout_ms == 0) timeout_ms = 1;
         }
@@ -574,10 +650,11 @@ uint64_t epoll_wait_impl(uint64_t epfd, uint64_t events, uint64_t max,
         timeout_ms = -1;
     }
     uint64_t start = ssfl_now_ms();
+    uint64_t ret = 0;
     for (;;) {
         uint64_t fl = ssfl_lock();
         ssfl_epoll_obj *eo = &g_epolls[em.obj_id];
-        if (!eo->used) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EBADF; }
+        if (!eo->used) { ssfl_unlock(fl); ret = (uint64_t)(int64_t)-EBADF; break; }
         ssfl_epitem snap[kMaxEpItems];
         ssfl_memcpy(snap, eo->items, sizeof(snap));
         ssfl_unlock(fl);
@@ -587,32 +664,57 @@ uint64_t epoll_wait_impl(uint64_t epfd, uint64_t events, uint64_t max,
             ssfl_fd_meta fm;
             if (ssfl_fd_snapshot(snap[i].fd, &fm) < 0) continue;
             uint32_t want = snap[i].events & ~(kEpollOneShot | kEpollEt);
-            uint32_t rev = ssfl_fd_ready(&fm, want | 0x10u);
-            uint32_t report = (rev & (want | kPollErr | kPollHup));
-            if (!report) continue;
-            uint8_t evb[12];
-            ssfl_memcpy(evb, &report, 4u);
-            ssfl_memcpy(evb + 4, &snap[i].data, 8u);
-            if (!ssfl_copy_to_user(events + out_n * 12u, evb, sizeof(evb)))
-                return out_n > 0 ? (uint64_t)(int64_t)out_n
-                                 : (uint64_t)(int64_t)-EFAULT;
-            out_n++;
-            if (snap[i].events & kEpollOneShot) {
+            uint32_t rev = ssfl_fd_ready(&fm, want | kPollErr | kPollHup);
+            uint32_t report = rev & (want | kPollErr | kPollHup | kPollRdhup);
+            bool is_et = (snap[i].events & kEpollEt) != 0;
+            bool emit;
+            if (is_et) {
+                /* 边沿触发：就绪边沿上报一次，保持已通知直到状态回落。 */
+                emit = report != 0u && !snap[i].notified;
+            } else {
+                emit = report != 0u;
+            }
+            /* 未就绪的 ET 项清除已通知状态，允许下次就绪重新上报。 */
+            if (is_et && report == 0u) {
                 fl = ssfl_lock();
                 for (int32_t j = 0; j < kMaxEpItems; j++) {
                     if (g_epolls[em.obj_id].items[j].used &&
                         g_epolls[em.obj_id].items[j].fd == snap[i].fd)
-                        g_epolls[em.obj_id].items[j].events &= ~(kPollIn | kPollOut);
+                        g_epolls[em.obj_id].items[j].notified = 0;
                 }
                 ssfl_unlock(fl);
             }
+            if (!emit) continue;
+            uint8_t evb[12];
+            ssfl_memcpy(evb, &report, 4u);
+            ssfl_memcpy(evb + 4, &snap[i].data, 8u);
+            if (!ssfl_copy_to_user(events + out_n * 12u, evb, sizeof(evb))) {
+                ssfl_sigctx_end(&sigctx);
+                return out_n > 0 ? (uint64_t)(int64_t)out_n
+                                 : (uint64_t)(int64_t)-EFAULT;
+            }
+            out_n++;
+            fl = ssfl_lock();
+            for (int32_t j = 0; j < kMaxEpItems; j++) {
+                if (g_epolls[em.obj_id].items[j].used &&
+                    g_epolls[em.obj_id].items[j].fd == snap[i].fd) {
+                    if (is_et) g_epolls[em.obj_id].items[j].notified = 1;
+                    if (snap[i].events & kEpollOneShot) {
+                        g_epolls[em.obj_id].items[j].events &= ~(kPollIn | kPollOut);
+                        g_epolls[em.obj_id].items[j].notified = 0;
+                    }
+                }
+            }
+            ssfl_unlock(fl);
         }
-        if (out_n > 0) return out_n;
-        if (timeout_ms == 0) return 0;
-        if (timeout_ms > 0 && ssfl_now_ms() - start >= (uint64_t)timeout_ms)
-            return 0;
+        if (out_n > 0) { ret = out_n; break; }
+        if (timeout_ms == 0) break;
+        if (timeout_ms > 0 && ssfl_now_ms() - start >= (uint64_t)timeout_ms) break;
+        if (ssfl_wait_pending()) { ret = (uint64_t)(int64_t)-EINTR; break; }
         Schedule::Yield();
     }
+    ssfl_sigctx_end(&sigctx);
+    return ret;
 }
 
 uint64_t inotify_init_impl(uint64_t flags, bool is1)
@@ -756,6 +858,7 @@ uint64_t inotify_read_impl(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count)
                         (o->flags & kLinuxO_NONBLOCK) != 0;
         ssfl_unlock(fl);
         if (nonblock) return (uint64_t)(int64_t)-EAGAIN;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -915,7 +1018,6 @@ uint64_t mq_send_impl(uint64_t fd, uint64_t umsg, uint64_t len, uint64_t prio,
     uint8_t tmp[kMqMsgMax];
     if (len > kMqMsgMax) return (uint64_t)(int64_t)-EMSGSIZE;
     if (len && !ssfl_copy_from_user(tmp, umsg, len)) return (uint64_t)(int64_t)-EFAULT;
-    uint64_t start = ssfl_now_ms();
     uint64_t deadline = 0;
     bool has_deadline = false;
     if (abs_timeout) {
@@ -943,7 +1045,7 @@ uint64_t mq_send_impl(uint64_t fd, uint64_t umsg, uint64_t len, uint64_t prio,
         ssfl_unlock(fl);
         if (nonblock) return (uint64_t)(int64_t)-EAGAIN;
         if (has_deadline && ssfl_now_ms() >= deadline) return (uint64_t)(int64_t)-ETIMEDOUT;
-        (void)start;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -990,6 +1092,7 @@ uint64_t mq_receive_impl(uint64_t fd, uint64_t umsg, uint64_t len,
         ssfl_unlock(fl);
         if (nonblock) return (uint64_t)(int64_t)-EAGAIN;
         if (has_deadline && ssfl_now_ms() >= deadline) return (uint64_t)(int64_t)-ETIMEDOUT;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -1306,7 +1409,8 @@ uint64_t semtimedop_impl(uint64_t semid_raw, uint64_t sops, uint64_t nsops,
             if (ops[i].flg & 04000) nowait = true;
         ssfl_unlock(fl);
         if (nowait) return (uint64_t)(int64_t)-EAGAIN;
-        if (timed && ssfl_now_ms() >= deadline_ms) return (uint64_t)(int64_t)-EAGAIN;
+        if (timed && ssfl_now_ms() >= deadline_ms) return (uint64_t)(int64_t)-ETIMEDOUT;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -1464,6 +1568,7 @@ uint64_t msgsnd_impl(uint64_t msqid_raw, uint64_t msgp, uint64_t msgsz, uint64_t
         }
         ssfl_unlock(fl);
         if (msgflg & 04000u) return (uint64_t)(int64_t)-EAGAIN;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -1522,6 +1627,7 @@ uint64_t msgrcv_impl(uint64_t msqid_raw, uint64_t msgp, uint64_t msgsz,
         bool nowait = (msgflg & 04000u) != 0;
         ssfl_unlock(fl);
         if (nowait) return (uint64_t)(int64_t)-ENOMSG;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -1606,6 +1712,7 @@ uint64_t mq_read_by_meta(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count)
         bool nonblock = (m->flags & kLinuxO_NONBLOCK) != 0;
         ssfl_unlock(fl);
         if (nonblock) return (uint64_t)(int64_t)-EAGAIN;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -1636,6 +1743,7 @@ uint64_t mq_write_by_meta(const ssfl_fd_meta *m, uint64_t ubuf, uint64_t count)
         bool nonblock = (m->flags & kLinuxO_NONBLOCK) != 0;
         ssfl_unlock(fl);
         if (nonblock) return (uint64_t)(int64_t)-EAGAIN;
+        if (ssfl_wait_pending()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -1758,6 +1866,7 @@ int32_t ssfl_poll_do(uint64_t fds_ptr, uint64_t nfds, int64_t timeout_ms)
             }
             return 0;
         }
+        if (ssfl_wait_pending()) return -EINTR;
         Schedule::Yield();
     }
 }
@@ -1798,9 +1907,14 @@ uint64_t ssfl_select_common(uint64_t nfds, uint64_t rfds, uint64_t wfds,
         }
         if (timeout_ms > 0 && timeout_ms < 1) timeout_ms = 1;
     }
-    (void)sigmask_arg;
+    /* pselect6：阻塞期间临时替换信号掩码（argpack：{sigset_t*, size}），返回前恢复。 */
+    ssfl_sigwait_ctx sigctx;
+    sigctx.active = false;
+    int32_t mrc = ssfl_sigctx_begin(sigmask_arg, 8u, pselect6, &sigctx);
+    if (mrc < 0) return (uint64_t)(int64_t)mrc;
     uint64_t start = ssfl_now_ms();
     uint64_t rout[16], wout[16], eout[16];
+    int64_t ret = 0;
     for (;;) {
         ssfl_memset(rout, 0, sizeof(rout));
         ssfl_memset(wout, 0, sizeof(wout));
@@ -1838,16 +1952,26 @@ uint64_t ssfl_select_common(uint64_t nfds, uint64_t rfds, uint64_t wfds,
         }
         if (total > 0 || timeout_ms == 0 ||
             (timeout_ms > 0 && ssfl_now_ms() - start >= (uint64_t)timeout_ms)) {
-            if (rfds && !ssfl_copy_to_user(rfds, rout, set_bytes))
+            if (rfds && !ssfl_copy_to_user(rfds, rout, set_bytes)) {
+                ssfl_sigctx_end(&sigctx);
                 return (uint64_t)(int64_t)-EFAULT;
-            if (wfds && !ssfl_copy_to_user(wfds, wout, set_bytes))
+            }
+            if (wfds && !ssfl_copy_to_user(wfds, wout, set_bytes)) {
+                ssfl_sigctx_end(&sigctx);
                 return (uint64_t)(int64_t)-EFAULT;
-            if (efds && !ssfl_copy_to_user(efds, eout, set_bytes))
+            }
+            if (efds && !ssfl_copy_to_user(efds, eout, set_bytes)) {
+                ssfl_sigctx_end(&sigctx);
                 return (uint64_t)(int64_t)-EFAULT;
-            return (uint64_t)total;
+            }
+            ret = total;
+            break;
         }
+        if (ssfl_wait_pending()) { ret = -EINTR; break; }
         Schedule::Yield();
     }
+    ssfl_sigctx_end(&sigctx);
+    return (uint64_t)ret;
 }
 
 uint64_t ssfl_pselect6_common(uint64_t nfds, uint64_t rfds, uint64_t wfds,
@@ -1859,7 +1983,6 @@ uint64_t ssfl_pselect6_common(uint64_t nfds, uint64_t rfds, uint64_t wfds,
 uint64_t ssfl_ppoll_common(uint64_t fds, uint64_t nfds, uint64_t tsp,
                            uint64_t sigmask, uint64_t sigsetsize)
 {
-    (void)sigmask; (void)sigsetsize;
     int64_t timeout_ms = -1;
     if (tsp) {
         ssfl_timespec ts;
@@ -1870,7 +1993,14 @@ uint64_t ssfl_ppoll_common(uint64_t fds, uint64_t nfds, uint64_t tsp,
         timeout_ms = ts.tv_sec * 1000ll + ts.tv_nsec / 1000000ll;
         if (ts.tv_sec > 0 && timeout_ms == 0) timeout_ms = 1;
     }
-    return (uint64_t)(int64_t)ssfl_poll_do(fds, nfds, timeout_ms);
+    /* ppoll：阻塞期间临时替换信号掩码，返回前恢复。 */
+    ssfl_sigwait_ctx sigctx;
+    sigctx.active = false;
+    int32_t mrc = ssfl_sigctx_begin(sigmask, sigsetsize, false, &sigctx);
+    if (mrc < 0) return (uint64_t)(int64_t)mrc;
+    int32_t prc = ssfl_poll_do(fds, nfds, timeout_ms);
+    ssfl_sigctx_end(&sigctx);
+    return (uint64_t)(int64_t)prc;
 }
 
 /* ---- 各对象公共入口 ---- */

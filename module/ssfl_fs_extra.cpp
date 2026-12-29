@@ -827,7 +827,7 @@ uint64_t ssfl_copy_file_range_common(uint64_t fd_in, uint64_t off_in,
     if (mi.is_dir || mo.is_dir) return (uint64_t)(int64_t)-EISDIR;
     if (mi.kind == SSFL_VK_PIPE || mo.kind == SSFL_VK_PIPE)
         return (uint64_t)(int64_t)-EINVAL;
-    if ((int32_t)fd_in == (int32_t)fd_out) return (uint64_t)(int64_t)-EINVAL;
+    /* 允许同 fd 拷贝：1024B 临时缓冲先读后写，重叠区间也保持一致。 */
     uint64_t pos_in = 0, pos_out = 0;
     if (off_in && read_user_u64(off_in, &pos_in) < 0)
         return (uint64_t)(int64_t)-EFAULT;

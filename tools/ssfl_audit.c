@@ -237,6 +237,45 @@ static int valid_status(const char *s)
            strcmp(s, "简化") == 0 || strcmp(s, "废弃") == 0;
 }
 
+/* 判断入口体是否为“裸错误占位”：剥掉外层花括号后只有一条 return，
+ * 返回值是某个负 errno 宏（经 ssfl_errc 或直接强转），且没有调用任何
+ * 帮助函数 / 内核原语。用于拦截把未落地子系统误标成“完整/简化”的清单漂移。
+ * 注意：只能看到入口层 __VA_ARGS__，common 内部固定返回 EOPNOTSUPP 的
+ * 情形需要结合模块源码人工复核（见审计报告备注）。 */
+static int body_is_bare_errno(const char *b)
+{
+    char buf[2048];
+    size_t n = strlen(b);
+    const char *p;
+    char *q;
+    static const char *errs[] = {
+        "-EPERM", "-EOPNOTSUPP", "-ENOSYS", "-EAGAIN", "-EINTR",
+        "-ENOTTY", "-ENODEV", NULL
+    };
+    int i;
+    if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+    memcpy(buf, b, n);
+    buf[n] = '\0';
+    p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    q = buf + strlen(buf);
+    while (q > p && (q[-1] == ' ' || q[-1] == '\t' || q[-1] == ';')) q--;
+    *q = '\0';
+    if (*p == '{' && q > p && q[-1] == '}') { p++; q--; *q = '\0'; }
+    while (*p == ' ' || *p == '\t') p++;
+    q = buf + strlen(buf);
+    while (q > p && (q[-1] == ' ' || q[-1] == '\t')) q--;
+    *q = '\0';
+    if (strncmp(p, "return", 6) != 0) return 0;
+    /* 出现第二条 return 或帮助函数 / 内核原语调用，就不算裸占位。 */
+    if (strstr(p + 6, "return") != NULL) return 0;
+    if (strstr(p, "_common") != NULL || strstr(p, "entry_") != NULL ||
+        strstr(p, "Schedule::") != NULL) return 0;
+    for (i = 0; errs[i]; i++)
+        if (strstr(p, errs[i]) != NULL) return 1;
+    return 0;
+}
+
 static void check_semantics(const struct call *c)
 {
     const char *b = c->body;
@@ -262,8 +301,15 @@ static void check_semantics(const struct call *c)
             fail("非废弃项未接到帮助函数或内核原语", c->nr, b);
         if (strcmp(c->status, "受限") == 0 &&
             !strstr(b, "-EPERM") && !strstr(b, "-EOPNOTSUPP") &&
-            !strstr(b, "-EINTR") && !strstr(b, "set_numa_stub"))
+            !strstr(b, "-EINTR") && !strstr(b, "set_numa_stub") &&
+            !strstr(b, "ssfl_ext_") &&
+            !strstr(b, "ssfl_fsopen_like") &&
+            !strstr(b, "ssfl_memfd_secret_common"))
             fail("受限项未返回明确错误码", c->nr, b);
+        if (strcmp(c->status, "完整") == 0 && body_is_bare_errno(b))
+            fail("完整项不能是裸错误占位", c->nr, b);
+        if (strcmp(c->status, "简化") == 0 && body_is_bare_errno(b))
+            fail("简化项不能是裸拒绝错误占位", c->nr, b);
     }
     if (strcmp(c->category, "废弃") == 0 && strcmp(c->status, "废弃") != 0)
         fail("废弃类别项状态必须为废弃", c->nr, c->name);
@@ -291,10 +337,17 @@ int main(int argc, char **argv)
         else if (strcmp(calls[i].status, "简化") == 0) simple++;
         else if (strcmp(calls[i].status, "废弃") == 0) obsolete++;
     }
+    /* 废弃/不存在调用号在 x86_64 上集合固定为 19 个；其余三类数量全部由
+     * manifest 状态动态统计，不在此硬编码预期值。 */
     if (obsolete != 19)
         fail("废弃项数量应为 19", -1, "");
-    if (declared_supported != call_count - obsolete)
-        fail("g_supported_count 与有效入口数量不一致", -1, "");
+    if (declared_supported < 0) {
+        fail("未在入口文件找到 g_supported_count 声明", -1, "");
+    } else if (declared_supported != full + limited + simple) {
+        fail("g_supported_count 与 完整+受限+简化 数量不一致", -1, "");
+    }
+    if (full + limited + simple != call_count - obsolete)
+        fail("有效入口数量与清单总数不一致", -1, "");
     if (errors) {
         printf("[FAIL] SSFL 系统调用审计失败：%d 项错误\n", errors);
         return 1;

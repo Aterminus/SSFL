@@ -15,10 +15,27 @@ constexpr int32_t kPktMax = 512;
 constexpr int32_t kMaxAddrs = 128;
 constexpr int32_t kMaxPending = 10;
 /* 单条 SCM_RIGHTS 消息最多携带的附属 fd 数；待接收附属消息队列长度。 */
-constexpr int32_t kMaxAncPerMsg = 4;
-constexpr int32_t kMaxAncMsgs = 4;
+constexpr int32_t kMaxAncPerMsg = 8;
+constexpr int32_t kMaxAncMsgs = 8;
 constexpr uint32_t kSolSocket = 1u;
 constexpr uint32_t kScmRights = 1u;
+/* SOL_SOCKET 选项编号（Linux x86_64）。 */
+constexpr uint32_t kSoReuseAddr = 2u;
+constexpr uint32_t kSoType = 3u;
+constexpr uint32_t kSoError = 4u;
+constexpr uint32_t kSoBroadcast = 6u;
+constexpr uint32_t kSoRcvbuf = 7u;
+constexpr uint32_t kSoSndbuf = 8u;
+constexpr uint32_t kSoKeepalive = 9u;
+constexpr uint32_t kSoLinger = 13u;
+constexpr uint32_t kSoReusePort = 15u;
+constexpr uint32_t kSoPeerCred = 17u;
+constexpr uint32_t kSoAcceptConn = 30u;
+constexpr uint32_t kSoProtocol = 38u;
+constexpr uint32_t kSoDomain = 39u;
+/* IPPROTO_TCP 选项。 */
+constexpr uint32_t kTcpNoDelay = 1u;
+constexpr uint32_t kIpProtoTcp = 6u;
 /* Linux x86_64 cmsghdr：cmsg_len(size_t=8) + cmsg_level(int) + cmsg_type(int)，
  * 数据从偏移 16 开始；传一个 int fd 的 CMSG_LEN=20、CMSG_SPACE=24。 */
 constexpr uint32_t kCmsgHdrLen = 16u;
@@ -92,9 +109,17 @@ struct ssfl_sock_obj {
     uint32_t peer_len;
     uint8_t local[kMaxAddrs];
     uint8_t peer[kMaxAddrs];
-    uint32_t sock_opts; /* SO_REUSEADDR 等 */
+    uint32_t sock_opts; /* SO_REUSEADDR/REUSEPORT 等位掩码 */
     int32_t rcv_to_ms;  /* SO_RCVTIMEO，0 表示阻塞到数据就绪 */
     int32_t snd_to_ms;  /* SO_SNDTIMEO，0 表示阻塞到可写空间 */
+    uint32_t rcvbuf;    /* SO_RCVBUF 请求值 */
+    uint32_t sndbuf;    /* SO_SNDBUF 请求值 */
+    uint32_t keepalive; /* SO_KEEPALIVE */
+    uint32_t broadcast;  /* SO_BROADCAST */
+    uint32_t nodelay;    /* TCP_NODELAY */
+    int32_t linger_onoff;/* SO_LINGER.l_onoff */
+    int32_t linger_linger;/* SO_LINGER.l_linger */
+    int32_t so_error;   /* SO_ERROR 待读错误，读取后清除 */
     uint32_t rx_head;
     uint32_t rx_count;
     ssfl_sock_pkt pkts[kMaxRxPkts];
@@ -266,6 +291,8 @@ int32_t sock_alloc_obj_locked(uint16_t domain, uint16_t type, uint16_t protocol)
             g_socks[i].type = type;
             g_socks[i].protocol = protocol;
             g_socks[i].pair_id = -1;
+            g_socks[i].rcvbuf = 65536u;
+            g_socks[i].sndbuf = 65536u;
             return i;
         }
     }
@@ -342,6 +369,31 @@ static bool sock_kind_passable(uint8_t kind)
            kind == SSFL_VK_TIMERFD || kind == SSFL_VK_EPOLL ||
            kind == SSFL_VK_SIGNALFD || kind == SSFL_VK_INOTIFY ||
            kind == SSFL_VK_MQ || kind == SSFL_VK_SOCKET;
+}
+
+/* 回收已安装但尚未交付给调用者的附属 fd，避免错误路径泄漏描述符。 */
+static void close_installed_fds(int32_t *fds, int32_t n)
+{
+    for (int32_t j = 0; j < n; j++)
+        if (fds[j] >= 0) (void)ssfl_close_common((uint64_t)fds[j]);
+}
+
+/* 存在未阻塞的待决信号时返回 true：阻塞等待循环据此退出并回 EINTR。 */
+static bool sock_pending_interrupt(void)
+{
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return false;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
+    bool intr = p && (p->sig_pending & ~p->sig_blocked & ~kSigUnblockable) != 0;
+    ssfl_unlock(fl);
+    return intr;
+}
+
+/* 记录待读 SO_ERROR；只保留首个未读错误。调用方已持锁。 */
+static void sock_record_error_locked(ssfl_sock_obj *s, int32_t err)
+{
+    if (s && s->so_error == 0) s->so_error = err;
 }
 
 int32_t sock_find_peer_locked(int32_t id)
@@ -477,6 +529,7 @@ uint64_t sock_recv_stream(int32_t obj_id, uint64_t ubuf, uint64_t len,
         if (nonblock || (flags & kMsgDontwait)) return (uint64_t)(int64_t)-EAGAIN;
         if (to_ms > 0 && ssfl_now_ms() - start >= (uint64_t)to_ms)
             return (uint64_t)(int64_t)-EAGAIN;
+        if (sock_pending_interrupt()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
 }
@@ -497,6 +550,7 @@ uint64_t sock_send_stream(int32_t obj_id, const uint8_t *data, uint64_t len,
             return done > 0 ? done : (uint64_t)(int64_t)-ENOTCONN;
         }
         if ((s->shut & kShutWr) || (p->shut[s->side ^ 1] & kShutRd) || p->refs <= 1) {
+            sock_record_error_locked(s, EPIPE);
             ssfl_unlock(fl);
             return done > 0 ? done : (uint64_t)(int64_t)-EPIPE;
         }
@@ -514,6 +568,7 @@ uint64_t sock_send_stream(int32_t obj_id, const uint8_t *data, uint64_t len,
         if (nonblock) return done > 0 ? done : (uint64_t)(int64_t)-EAGAIN;
         if (to_ms > 0 && ssfl_now_ms() - start >= (uint64_t)to_ms)
             return done > 0 ? done : (uint64_t)(int64_t)-EAGAIN;
+        if (sock_pending_interrupt()) return done > 0 ? done : (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
     return done;
@@ -600,6 +655,7 @@ uint64_t sock_recv_pkt(int32_t obj_id, uint64_t ubuf, uint64_t len,
         }
         ssfl_unlock(fl);
         if (nonblock || (flags & kMsgDontwait)) return (uint64_t)(int64_t)-EAGAIN;
+        if (sock_pending_interrupt()) return (uint64_t)(int64_t)-EINTR;
         Schedule::Yield();
     }
     uint64_t copy = pkt_len < len ? pkt_len : len;
@@ -1317,19 +1373,25 @@ uint64_t ssfl_recvmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
     uint32_t out_namelen = 0;
     if (name && cap_namelen && m.kind == SSFL_VK_SOCKET) {
         uint32_t put = cap_namelen < src_len ? cap_namelen : src_len;
-        if (put && !ssfl_copy_to_user(name, src, put))
+        if (put && !ssfl_copy_to_user(name, src, put)) {
+            close_installed_fds(newfds, alloc_count);
             return (uint64_t)(int64_t)-EFAULT;
+        }
         out_namelen = src_len;
     }
     uint64_t left = got;
     uint64_t off = 0;
     for (uint64_t i = 0; i < iovlen && left > 0; i++) {
         ssfl_iovec iov;
-        if (!ssfl_copy_from_user(&iov, iovp + i * 16u, 16u))
+        if (!ssfl_copy_from_user(&iov, iovp + i * 16u, 16u)) {
+            close_installed_fds(newfds, alloc_count);
             return (uint64_t)(int64_t)-EFAULT;
+        }
         uint64_t n = iov.iov_len < left ? iov.iov_len : left;
-        if (n && !ssfl_copy_to_user(iov.iov_base, data + off, n))
+        if (n && !ssfl_copy_to_user(iov.iov_base, data + off, n)) {
+            close_installed_fds(newfds, alloc_count);
             return (uint64_t)(int64_t)-EFAULT;
+        }
         off += n;
         left -= n;
     }
@@ -1348,11 +1410,16 @@ uint64_t ssfl_recvmsg_common(uint64_t fd, uint64_t umsg, uint64_t flags)
             ssfl_memcpy(cmsg + 12u, &ctype, 4u);
             for (int32_t i = 0; i < batch.count; i++)
                 ssfl_memcpy(cmsg + 16u + 4u * (uint32_t)i, &newfds[i], 4u);
-            if (!ssfl_copy_to_user(control, cmsg, need))
+            if (!ssfl_copy_to_user(control, cmsg, need)) {
+                close_installed_fds(newfds, alloc_count);
                 return (uint64_t)(int64_t)-EFAULT;
+            }
             out_controllen = need;
         } else {
-            /* 控制缓冲不足：fd 已安装，msg_controllen 写 0，置 MSG_CTRUNC。 */
+            /* 控制缓冲不足：释放已安装的附属 fd（引用随之归还对象），
+             * msg_controllen 写 0，置 MSG_CTRUNC，不泄漏描述符与引用。 */
+            for (int32_t j = 0; j < alloc_count; j++)
+                (void)ssfl_close_common((uint64_t)newfds[j]);
             msg_flags |= kMsgTrunc;
         }
     }
@@ -1439,25 +1506,51 @@ uint64_t ssfl_setsockopt_common(uint64_t fd, uint64_t level, uint64_t opt,
     int32_t rc = ssfl_fd_snapshot((int32_t)fd, &m);
     if (rc < 0) return (uint64_t)(int64_t)rc;
     if (m.kind != SSFL_VK_SOCKET) return (uint64_t)(int64_t)-ENOTSOCK;
-    int32_t ival = 0;
+    if (len > 128u) return (uint64_t)(int64_t)-EINVAL;
+    uint32_t uival = 0;
     if (len >= 4u) {
-        if (!val || !ssfl_copy_from_user(&ival, val, 4u))
+        if (!val || !ssfl_copy_from_user(&uival, val, 4u))
             return (uint64_t)(int64_t)-EFAULT;
-    } else if (len != 0) {
+    } else if (len != 0u) {
         return (uint64_t)(int64_t)-EINVAL;
     }
     uint64_t fl = ssfl_lock();
     int32_t id = sock_meta_obj(&m);
     if (id < 0) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EBADF; }
     ssfl_sock_obj *s = &g_socks[id];
-    if (level == 1u) { /* SOL_SOCKET */
+    if (level == kSolSocket) {
         switch ((uint32_t)opt) {
-        case 2u: /* SO_REUSEADDR */
-            if (ival) s->sock_opts |= 1u; else s->sock_opts &= ~1u;
+        case kSoReuseAddr:
+            if (uival) s->sock_opts |= 1u; else s->sock_opts &= ~1u;
             ssfl_unlock(fl); return 0;
-        case 15u: /* SO_REUSEPORT */
-            if (ival) s->sock_opts |= 2u; else s->sock_opts &= ~2u;
+        case kSoReusePort:
+            if (uival) s->sock_opts |= 2u; else s->sock_opts &= ~2u;
             ssfl_unlock(fl); return 0;
+        case kSoBroadcast:
+            s->broadcast = uival ? 1u : 0u;
+            ssfl_unlock(fl); return 0;
+        case kSoKeepalive:
+            s->keepalive = uival ? 1u : 0u;
+            ssfl_unlock(fl); return 0;
+        case kSoRcvbuf:
+            if (len != 4u) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EINVAL; }
+            s->rcvbuf = uival;
+            ssfl_unlock(fl); return 0;
+        case kSoSndbuf:
+            if (len != 4u) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EINVAL; }
+            s->sndbuf = uival;
+            ssfl_unlock(fl); return 0;
+        case kSoLinger: {
+            if (len != 8u) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EINVAL; }
+            int32_t onoff = 0, linger = 0;
+            if (!val || !ssfl_copy_from_user(&onoff, val, 4u) ||
+                !ssfl_copy_from_user(&linger, val + 4u, 4u)) {
+                ssfl_unlock(fl); return (uint64_t)(int64_t)-EFAULT;
+            }
+            s->linger_onoff = onoff;
+            s->linger_linger = linger;
+            ssfl_unlock(fl); return 0;
+        }
         case kSoRcvTimeo: case kSoSndTimeo: {
             if (len != 16u) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EINVAL; }
             int64_t tv_sec = 0, tv_usec = 0;
@@ -1474,21 +1567,24 @@ uint64_t ssfl_setsockopt_common(uint64_t fd, uint64_t level, uint64_t opt,
             else s->snd_to_ms = (int32_t)ms;
             ssfl_unlock(fl); return 0;
         }
-        case 3u: case 4u: case 7u: case 8u: case 9u: case 13u:
-            ssfl_unlock(fl); return 0;
+        /* 只读选项：SO_TYPE/SO_ERROR/SO_ACCEPTCONN/SO_PROTOCOL/SO_DOMAIN。 */
+        case kSoType: case kSoError: case kSoAcceptConn:
+        case kSoProtocol: case kSoDomain: case kSoPeerCred:
+            ssfl_unlock(fl); return (uint64_t)(int64_t)-EINVAL;
         default:
             ssfl_unlock(fl); return (uint64_t)(int64_t)-ENOPROTOOPT;
         }
     }
-    if (level == 6u) { /* IPPROTO_TCP */
-        if (opt == 1u || opt == 2u) { ssfl_unlock(fl); return 0; } /* NODELAY/CORK */
+    if (level == kIpProtoTcp) {
+        if (opt == kTcpNoDelay) {
+            s->nodelay = uival ? 1u : 0u;
+            ssfl_unlock(fl); return 0;
+        }
         ssfl_unlock(fl);
         return (uint64_t)(int64_t)-ENOPROTOOPT;
     }
-    if (level == 0u || level == 41u) { /* IPPROTO_IP / IPV6 */
-        ssfl_unlock(fl);
-        return 0;
-    }
+    /* IP/IPV6 层选项在纯回环兼容栈内不落地：接受调用但不改变状态。 */
+    if (level == 0u || level == 41u) { ssfl_unlock(fl); return 0; }
     ssfl_unlock(fl);
     return (uint64_t)(int64_t)-ENOPROTOOPT;
 }
@@ -1509,26 +1605,39 @@ uint64_t ssfl_getsockopt_common(uint64_t fd, uint64_t level, uint64_t opt,
     if (id < 0) { ssfl_unlock(fl); return (uint64_t)(int64_t)-EBADF; }
     ssfl_sock_obj *s = &g_socks[id];
     bool ok = true;
+    bool is_tv = false;
+    bool is_linger = false;
     int32_t out = 0;
     int32_t to_ms = 0;
-    bool is_tv = false;
-    if (level == 1u) {
+    int32_t l_on = 0, l_ling = 0;
+    if (level == kSolSocket) {
         switch ((uint32_t)opt) {
-        case 2u: out = (s->sock_opts & 1u) ? 1 : 0; break;
-        case 3u: out = (int32_t)s->type; break;
-        case 4u: out = 0; break; /* SO_ERROR */
-        case 7u: case 8u: out = 65536; break;
-        case 9u: out = 0; break;
-        case 17u: out = 1; break; /* SO_PEERCRED 之外的 SO_ACCEPTCONN? */
-        case 30u: out = s->listening ? 1 : 0; break; /* SO_ACCEPTCONN */
-        case 38u: out = s->protocol; break;
-        case 39u: out = s->domain; break;
+        case kSoReuseAddr: out = (s->sock_opts & 1u) ? 1 : 0; break;
+        case kSoReusePort: out = (s->sock_opts & 2u) ? 1 : 0; break;
+        case kSoType: out = (int32_t)s->type; break;
+        case kSoError:
+            out = s->so_error;
+            s->so_error = 0; /* SO_ERROR 读取后清除 */
+            break;
+        case kSoBroadcast: out = (int32_t)s->broadcast; break;
+        case kSoRcvbuf: out = (int32_t)s->rcvbuf; break;
+        case kSoSndbuf: out = (int32_t)s->sndbuf; break;
+        case kSoKeepalive: out = (int32_t)s->keepalive; break;
+        case kSoLinger:
+            is_linger = true;
+            l_on = s->linger_onoff;
+            l_ling = s->linger_linger;
+            break;
+        case kSoAcceptConn: out = s->listening ? 1 : 0; break;
+        case kSoProtocol: out = (int32_t)s->protocol; break;
+        case kSoDomain: out = (int32_t)s->domain; break;
         case kSoRcvTimeo: to_ms = s->rcv_to_ms; is_tv = true; break;
         case kSoSndTimeo: to_ms = s->snd_to_ms; is_tv = true; break;
+        case kSoPeerCred: ok = false; break; /* 无凭据对象可回读 */
         default: ok = false; break;
         }
-    } else if (level == 6u && opt == 1u) {
-        out = 0;
+    } else if (level == kIpProtoTcp && opt == kTcpNoDelay) {
+        out = (int32_t)s->nodelay;
     } else if (level == 0u || level == 41u) {
         out = 0;
     } else {
@@ -1544,6 +1653,16 @@ uint64_t ssfl_getsockopt_common(uint64_t fd, uint64_t level, uint64_t opt,
             !ssfl_copy_to_user(val + 8u, &tv_usec, 8u))
             return (uint64_t)(int64_t)-EFAULT;
         uint32_t outlen = 16u;
+        if (!ssfl_copy_to_user(len_ptr, &outlen, 4u))
+            return (uint64_t)(int64_t)-EFAULT;
+        return 0;
+    }
+    if (is_linger) {
+        if (cap < 8u) return (uint64_t)(int64_t)-EINVAL;
+        if (!ssfl_copy_to_user(val, &l_on, 4u) ||
+            !ssfl_copy_to_user(val + 4u, &l_ling, 4u))
+            return (uint64_t)(int64_t)-EFAULT;
+        uint32_t outlen = 8u;
         if (!ssfl_copy_to_user(len_ptr, &outlen, 4u))
             return (uint64_t)(int64_t)-EFAULT;
         return 0;

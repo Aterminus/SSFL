@@ -25,9 +25,9 @@
 23	select	定时与事件	完整	同步多路复用
 24	sched_yield	进程	完整	让出处理器
 25	mremap	内存	完整	重映射内存区间
-26	msync	内存	简化	校验页对齐与 flags；无文件回写通道，匿名/文件映射均空操作返 0
+26	msync	内存	简化	校验页对齐、flags 与区间溢出并查找 VMA；无文件映射脏页跟踪/回写通道，匿名与文件映射均无回写/失效动作，校验后返 0
 27	mincore	内存	完整	查询页面驻留状态
-28	madvise	内存	简化	校验地址对齐与 advice 范围；无建议落地动作，返 0
+28	madvise	内存	简化	校验地址对齐、advice 范围与溢出并查找 VMA；DONTNEED/FREE/PAGEOUT 仅本地记账空槽，无页回收/预取后端，校验后返 0
 29	shmget	IPC	完整	取得共享内存标识
 30	shmat	IPC	完整	附加共享内存
 31	shmctl	IPC	完整	控制共享内存
@@ -73,8 +73,8 @@
 71	msgctl	IPC	完整	控制消息队列
 72	fcntl	文件与目录	完整	描述符控制
 73	flock	文件与目录	完整	管理文件锁
-74	fsync	文件与目录	简化	校验真实常规文件；v1 直通后端无页缓存且未导出 journal 冲刷，空操作返 0（不保证落盘）；非文件返 EINVAL，坏 fd 返 EBADF
-75	fdatasync	文件与目录	简化	同 fsync，仅同步数据语义；校验真实常规文件后空操作返 0；非文件返 EINVAL，坏 fd 返 EBADF
+74	fsync	文件与目录	简化	REAL 文件经 kernel.vfs.v2 fsync(how=META) 回写 file_cache 该 file_id 脏条目；write-through 后端无延迟脏元数据队列；管道/目录/设备返 ESPIPE/EISDIR/EINVAL，memfd 无可落盘介质
+75	fdatasync	文件与目录	简化	同 fsync，how=0 数据位；经 v2 回写 file_cache 脏条目，write-through 后端不区分数据/元数据回写路径；管道/目录/设备返 ESPIPE/EISDIR/EINVAL
 76	truncate	文件与目录	完整	按路径截断文件
 77	ftruncate	文件与目录	完整	按描述符截断文件
 78	getdents	文件与目录	完整	枚举目录项
@@ -100,7 +100,7 @@
 98	getrusage	进程	完整	读取资源用量
 99	sysinfo	系统信息	完整	读取系统统计
 100	times	进程	完整	读取进程时间
-101	ptrace	安全与审计	受限	无进程跟踪/调试子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
+101	ptrace	安全与审计	简化	模块级 ptrace 子集：TraceMe/Attach/Detach/PeekText/PeekData/PokeText/PokeData/GetRegs/SetRegs/Cont 落地本地跟踪关系表、用户内存拷贝与寄存器读写；无确定性停止态调度钩子、不投递 SIGSTOP，Syscall 停止钩子 EOPNOTSUPP
 102	getuid	进程	完整	取得实际用户标识
 103	syslog	系统控制	受限	无内核日志读取通道；非 root 返 EPERM，root 返 EOPNOTSUPP
 104	getgid	进程	完整	取得实际组标识
@@ -148,24 +148,24 @@
 146	sched_get_priority_max	进程	完整	取得静态优先级上限
 147	sched_get_priority_min	进程	完整	取得静态优先级下限
 148	sched_rr_get_interval	进程	完整	读取轮转时间片
-149	mlock	内存	简化	无页锁定/交换条子系统；校验地址与 flags 后空操作返 0
-150	munlock	内存	简化	无页锁定子系统；校验地址与 flags 后空操作返 0
-151	mlockall	内存	简化	无全内存锁定子系统；校验 flags 后空操作返 0
-152	munlockall	内存	简化	无全内存锁定子系统；空操作返 0
-153	vhangup	系统控制	受限	无控制终端挂断子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
+149	mlock	内存	简化	页对齐/溢出/flags 校验 + 每进程 64 区间锁定记账与重复区间去重；内核无 swap/换页子系统，不能真正阻止换出，仅维护可观测本地状态
+150	munlock	内存	简化	校验对齐/溢出并清除本地匹配锁定区间记账；无实际换页保护可撤销
+151	mlockall	内存	简化	校验 MCL_CURRENT/MCL_FUTURE 并按进程记录 mlockall 标志；无未来换页/缺页锁定后端
+152	munlockall	内存	简化	清本进程全部锁定区间记账与 mlockall 标志；无实际换页保护可撤销
+153	vhangup	系统控制	受限	SSFL 无控制终端抽象；root 下挂断状态仅记入本地表，无真实 tty 可关闭，非 root 返 EPERM
 154	modify_ldt	系统控制	受限	VMM 未暴露用户态 LDT；cmd 越界返 EINVAL，否则 EOPNOTSUPP
-155	pivot_root	文件系统	受限	无挂载命名空间与根切换子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
+155	pivot_root	文件系统	简化	记录进程虚拟根视图；绝对路径基于该根拼接并做前缀边界校验，逃逸根外拒绝；fchdir/已打开 fd 不受路径层约束，/proc/self/root 符号链接未生成
 156	_sysctl	废弃	废弃	Linux 已废弃的内核参数调用
 157	prctl	进程	完整	进程控制请求
 158	arch_prctl	进程	完整	架构相关控制
 159	adjtimex	定时与事件	完整	调整系统时钟
 160	setrlimit	进程	完整	设置资源限制
-161	chroot	文件系统	受限	无隔离根目录子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
-162	sync	文件与目录	简化	无全局文件系统冲刷接口；直通后端无页缓存可回写，空操作返 0
-163	acct	系统控制	受限	无进程记账子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
+161	chroot	文件系统	简化	记录进程虚拟根并由 vfs 路径解析做越界拒绝；根视图按进程保存、fork 继承、退出清空；未隔离已打开 fd 与 fchdir
+162	sync	文件与目录	简化	经 kernel.vfs.v2 sync_all() 遍历当前进程 FD 表逐句柄冲刷 file_cache 脏条目；非全系统块设备回写，write-through 后端无延迟脏队列
+163	acct	系统控制	简化	root 下可打开记账 backing 文件并开关记账；退出时写最小 128 字节 BSD 记账记录到 VFS 文件；记录字段精简，无完整内核记账统计
 164	settimeofday	定时与事件	完整	设置系统时间
-165	mount	文件系统	受限	兼容层未开放用户态挂载；契约 mount/umount 仅供内建注册；非 root 返 EPERM，root 返 EOPNOTSUPP
-166	umount2	文件系统	受限	兼容层未开放用户态卸载；非 root 返 EPERM，root 返 EOPNOTSUPP
+165	mount	文件系统	简化	经 kernel.fs.vfs 契约 mount() 切换内核挂载表；不解析 fstype、不维护第二份挂载树；重挂/绑定/移动/递归传播/共享私有从属不可绑定返 EOPNOTSUPP，非 root 返 EPERM
+166	umount2	文件系统	简化	经契约 umount() 卸载挂载点；FORCE/DETACH/EXPIRE flags 不支持返 EOPNOTSUPP，非 root 返 EPERM
 167	swapon	文件系统	受限	无交换条子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
 168	swapoff	文件系统	受限	无交换条子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
 169	reboot	系统控制	受限	eco=1 不暴露重启路径；非 root 返 EPERM，root 返 EOPNOTSUPP（仅返回 errno，不执行重启）
@@ -186,7 +186,7 @@
 184	tuxcall	废弃	废弃	Linux 已废弃的兼容调用
 185	security	废弃	废弃	Linux 已废弃的安全调用
 186	gettid	进程	完整	取得线程标识
-187	readahead	文件与目录	简化	校验真实常规文件；无页缓存可预热，空操作返 0；非文件返 EINVAL，坏 fd 返 EBADF
+187	readahead	文件与目录	简化	fd/目录/REAL/溢出/文件大小范围校验，经 v2 readahead 做范围校验；无独立异步预取线程，不会提前填充缓存
 188	setxattr	文件与目录	完整	设置扩展属性
 189	lsetxattr	文件与目录	完整	设置链接扩展属性
 190	fsetxattr	文件与目录	完整	设置描述符扩展属性
@@ -205,11 +205,11 @@
 203	sched_setaffinity	进程	完整	设置处理器亲和性
 204	sched_getaffinity	进程	完整	读取处理器亲和性
 205	set_thread_area	废弃	废弃	Linux 已废弃的线程局部存储调用
-206	io_setup	文件与目录	受限	无异步 I/O 上下文；返 EOPNOTSUPP
-207	io_destroy	文件与目录	受限	无异步 I/O 上下文；返 EOPNOTSUPP
-208	io_getevents	文件与目录	受限	无异步 I/O 事件队列；返 EOPNOTSUPP
-209	io_submit	文件与目录	受限	无异步 I/O 提交路径；返 EOPNOTSUPP
-210	io_cancel	文件与目录	受限	无异步 I/O 取消路径；返 EOPNOTSUPP
+206	io_setup	文件与目录	简化	分配本地 AIO 上下文表并返回句柄；无独立内核 AIO 工作线程，提交在 syscall 上下文内联完成
+207	io_destroy	文件与目录	简化	释放本地 AIO 上下文；无后台线程需要回收
+208	io_getevents	文件与目录	简化	完成环出队，支持最小完成数与超时，等待期让出；无独立后台线程
+209	io_submit	文件与目录	简化	解析 iocb 并内联执行 pread/pwrite/readv/writev/fsync/noop，结果入完成环；无后台异步执行
+210	io_cancel	文件与目录	简化	提交内联完成，无在途请求可取消；返 EINVAL，已完成项在完成环
 211	get_thread_area	废弃	废弃	Linux 已废弃的线程局部存储调用
 212	lookup_dcookie	废弃	废弃	Linux 已废弃的目录缓存查询调用
 213	epoll_create	定时与事件	完整	创建事件轮询描述符
@@ -250,8 +250,8 @@
 248	add_key	安全与审计	完整	添加内核密钥
 249	request_key	安全与审计	完整	请求内核密钥
 250	keyctl	安全与审计	完整	控制内核密钥
-251	ioprio_set	进程	简化	校验 which/优先级类别后存入本进程状态；调度器当前不按 I/O 优先级排序
-252	ioprio_get	进程	简化	返回本进程保存的 ioprio（默认 IOPRIO_CLASS_BE 优先级 4）
+251	ioprio_set	进程	简化	校验 which(1/2/3) 与 class/data 编码后存入本进程 ioprio（class0 data 必须 0，class1/2 data<=7）；IO 调度器当前不读取该值
+252	ioprio_get	进程	简化	读回本进程保存的 ioprio，缺省 (2<<13)|4（BE 优先级 4）；只读本地状态
 253	inotify_init	文件与目录	完整	创建 inotify 实例
 254	inotify_add_watch	文件与目录	完整	添加 inotify 监视
 255	inotify_rm_watch	文件与目录	完整	移除 inotify 监视
@@ -271,12 +271,12 @@
 269	faccessat	文件与目录	完整	按目录描述符检查访问权限
 270	pselect6	定时与事件	完整	同步多路复用（信号掩码版）
 271	ppoll	定时与事件	完整	轮询描述符（纳秒超时版）
-272	unshare	进程	受限	无命名空间隔离子系统；未知 flags 返 EINVAL，否则 EOPNOTSUPP
+272	unshare	进程	简化	Mount/Uts 标志记入本地 ns_flags；Ipc/User/Pid/Net/Cgroup 命名空间 EOPNOTSUPP；本地标志未驱动真实隔离
 273	set_robust_list	进程	完整	设置健壮互斥量链表
 274	get_robust_list	进程	完整	读取健壮互斥量链表
 275	splice	文件与目录	完整	在两描述符间拼接数据
 276	tee	文件与目录	完整	复制管道数据
-277	sync_file_range	文件与目录	简化	校验 flags 与真实文件；无区间冲刷后端，空操作返 0；非法 flags 返 EINVAL，非文件返 EINVAL，坏 fd 返 EBADF
+277	sync_file_range	文件与目录	简化	校验 flags/溢出；REAL 句柄经 v2 fsync(META) 整句柄冲刷 file_cache 脏条目；不支持按区间粒度回写，write-through 无延迟脏队列
 278	vmsplice	文件与目录	完整	把用户页拼接到管道
 279	move_pages	内存	受限	无页面迁移子系统；返 EOPNOTSUPP
 280	utimensat	文件与目录	完整	按路径设置纳秒时间
@@ -284,7 +284,7 @@
 282	signalfd	信号	完整	创建信号描述符
 283	timerfd_create	定时与事件	完整	创建定时器描述符
 284	eventfd	定时与事件	完整	创建事件计数描述符
-285	fallocate	文件与目录	完整	预分配或调整文件空间
+285	fallocate	文件与目录	完整	核心路径真实数据移动：置零模式经 VFS 写零字节，非 keep-size 扩展写末尾零扩文件，memfd 真实置零/扩容；REAL punch hole 返 EOPNOTSUPP，UNSHARE 为 no-op
 286	timerfd_settime	定时与事件	完整	设置定时器描述符
 287	timerfd_gettime	定时与事件	完整	读取定时器描述符
 288	accept4	网络	完整	接受连接（带标志）
@@ -297,15 +297,15 @@
 295	preadv	文件与目录	完整	带偏移向量读取
 296	pwritev	文件与目录	完整	带偏移向量写入
 297	rt_tgsigqueueinfo	信号	完整	向线程组排队信号
-298	perf_event_open	安全与审计	受限	无性能事件子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
+298	perf_event_open	安全与审计	受限	无 PMU；硬件事件与未列出的软件事件返 EOPNOTSUPP，软件事件建本地对象（真实单调时间基，不伪造硬件计数）
 299	recvmmsg	网络	完整	批量接收消息
 300	fanotify_init	安全与审计	受限	fanotify 监视子系统未实现；非 root 返 EPERM，root 返 EOPNOTSUPP
 301	fanotify_mark	安全与审计	受限	fanotify 标记子系统未实现；非 root 返 EPERM，root 返 EOPNOTSUPP
 302	prlimit64	进程	完整	按进程设置资源限制
-303	name_to_handle_at	文件系统	受限	VFS v1 不导出可序列化文件句柄；返 EOPNOTSUPP
-304	open_by_handle_at	文件系统	受限	无文件句柄打开路径；返 EOPNOTSUPP
+303	name_to_handle_at	文件系统	受限	本地文件句柄对象表：由已解析路径生成句柄并回写；VFS v1 无反向 inode 查表，句柄仅在本进程此前解析过的路径缓存内有效
+304	open_by_handle_at	文件系统	受限	从本进程缓存句柄回打开；缓存外或失效句柄返 ESTALE；无反向 inode 查表
 305	clock_adjtime	定时与事件	完整	调整指定时钟
-306	syncfs	文件与目录	简化	校验真实常规文件；无文件系统冲刷接口，空操作返 0；非文件返 EINVAL，坏 fd 返 EBADF
+306	syncfs	文件与目录	简化	fd 分类校验后经 v2 sync_filesystem 校验 fd 与挂载点；后端无日志事务回写
 307	sendmmsg	网络	完整	批量发送消息
 308	setns	进程	受限	无命名空间接入子系统；返 EOPNOTSUPP
 309	getcpu	系统信息	完整	读取当前处理器与节点
@@ -316,35 +316,35 @@
 314	sched_setattr	进程	完整	设置调度属性
 315	sched_getattr	进程	完整	读取调度属性
 316	renameat2	文件与目录	完整	按目录描述符重命名（带标志）
-317	seccomp	安全与审计	简化	无 BPF 过滤挂载；STRICT 空操作放行，GET_ACTION_AVAIL/GET_NOTIF_SIZES 探测成功返 0，SET_FILTER 返 EOPNOTSUPP，非法 op 返 EINVAL
+317	seccomp	安全与审计	简化	经典 BPF 静态校验 + 解释器 + 每进程过滤链；STRICT 最小白名单；TRAP 发 SIGSYS；KILL 置 killed 标记（KILL_PROCESS 退化为线程语义）；ERRNO 返回指定 errno；无 notify fd，KILL 的真实线程/进程终止由上层接线
 318	getrandom	系统信息	完整	读取随机字节
 319	memfd_create	内存	完整	创建内存文件
 320	kexec_file_load	安全与审计	受限	无 kexec 镜像加载子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
-321	bpf	安全与审计	受限	无 BPF 过滤器子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
+321	bpf	安全与审计	简化	HASH/ARRAY map 创建/lookup/update/delete 落地本地对象表与 fd；MAP_NEXT_ID/NEXT_KEY 遍历与 PROG_LOAD（验证器/JIT）未实现返 EOPNOTSUPP
 322	execveat	进程	完整	按目录描述符执行程序
 323	userfaultfd	内存	受限	无用户态缺页描述符子系统；返 EOPNOTSUPP
 324	membarrier	IPC	完整	执行内存屏障
-325	mlock2	内存	简化	无页锁定子系统；校验地址/flags 后空操作返 0
-326	copy_file_range	文件与目录	完整	在两文件间复制区间
+325	mlock2	内存	简化	复用 mlock 区间记账并校验 flags 仅允许 MLOCK_ONFAULT；内核无换页子系统，不能真正阻止换出
+326	copy_file_range	文件与目录	完整	1024B 缓冲先读后写真实循环，返回已拷贝字节数；支持同 fd 重叠区间（缓冲保序）；flags!=0 返 EINVAL，pipe 拒绝
 327	preadv2	文件与目录	完整	带标志向量读取
 328	pwritev2	文件与目录	完整	带标志向量写入
-329	pkey_mprotect	内存	简化	pkey 非 0 返 EOPNOTSUPP；否则退回 mprotect 校验
-330	pkey_alloc	内存	受限	无内存保护键子系统；返 EOPNOTSUPP
-331	pkey_free	内存	受限	无内存保护键子系统；返 EOPNOTSUPP
+329	pkey_mprotect	内存	简化	校验 prot 与 pkey 权限位，冲突返 EACCES，随后退回 mprotect；无硬件 PKRU，保护键不在缺页/访问路径强制
+330	pkey_alloc	内存	简化	本地 pkey 槽位与访问权限记账；无硬件 PKRU，保护键不在缺页/访问路径强制
+331	pkey_free	内存	简化	释放本地 pkey 槽位；无硬件 PKRU 状态回收
 332	statx	文件与目录	完整	读取扩展路径状态
-333	io_pgetevents	文件与目录	受限	无 AIO 批量事件获取；返 EOPNOTSUPP
-334	rseq	IPC	完整	重启可重启序列
+333	io_pgetevents	文件与目录	简化	同 io_getevents，批量取完成事件；无独立后台线程
+334	rseq	IPC	简化	本地登记 rseq 指针/长度与注册状态；内核无重启可恢复序列状态，不在抢占/信号路径复位 rseq 状态
 335	skygui	系统控制	完整	Linux GUI 窗口创建提交轮询销毁与原生桌面桥接
 424	pidfd_send_signal	进程	完整	通过进程描述符发送信号
-425	io_uring_setup	安全与审计	受限	io_uring 实例子系统未实现；返 EOPNOTSUPP
-426	io_uring_enter	安全与审计	受限	io_uring 提交子系统未实现；返 EOPNOTSUPP
-427	io_uring_register	安全与审计	受限	io_uring 资源注册未实现；返 EOPNOTSUPP
+425	io_uring_setup	安全与审计	简化	分配 SQ/CQ 环与 SQE 数组本地映射并回填 params 偏移布局；无内核轮询线程/SQ 轮询亲和/延迟任务运行，相应 flags 拒 EOPNOTSUPP
+426	io_uring_enter	安全与审计	简化	处理 SQ 提交并回写 CQ；NOP/READ/WRITE/READV/WRITEV/FSYNC 内联执行，其余 opcode EOPNOTSUPP；无内核任务轮询
+427	io_uring_register	安全与审计	受限	队列机制可用；缓冲/文件/事件 fd/探针等资源注册需要独立资源表，当前返 EOPNOTSUPP
 428	open_tree	文件与目录	受限	无挂载树打开子系统；返 EOPNOTSUPP
 429	move_mount	文件与目录	受限	无挂载点迁移子系统；返 EOPNOTSUPP
-430	fsopen	文件与目录	完整	创建文件系统上下文
-431	fsconfig	文件与目录	完整	配置文件系统上下文
-432	fsmount	文件与目录	完整	创建挂载对象
-433	fspick	文件与目录	完整	选取挂载点
+430	fsopen	文件系统	受限	fsopen_like 占位恒返 EOPNOTSUPP；无文件系统上下文子系统
+431	fsconfig	文件系统	受限	fsopen_like 占位恒返 EOPNOTSUPP；无文件系统上下文配置通道
+432	fsmount	文件系统	受限	fsopen_like 占位恒返 EOPNOTSUPP；无挂载对象子系统
+433	fspick	文件系统	受限	fsopen_like 占位恒返 EOPNOTSUPP；无挂载点选取子系统
 434	pidfd_open	进程	完整	按进程标识取得描述符
 435	clone3	进程	完整	创建进程（扩展结构）
 436	close_range	文件与目录	完整	关闭区间描述符
@@ -355,12 +355,12 @@
 441	epoll_pwait2	定时与事件	完整	等待事件轮询（纳秒超时版）
 442	mount_setattr	文件系统	受限	无挂载属性修改子系统；返 EOPNOTSUPP
 443	quotactl_fd	文件系统	受限	无配额子系统；非 root 返 EPERM，root 返 EOPNOTSUPP
-444	landlock_create_ruleset	安全与审计	受限	landlock 规则集未实现；返 EOPNOTSUPP
-445	landlock_add_rule	安全与审计	受限	landlock 规则未实现；返 EOPNOTSUPP
-446	landlock_restrict_self	安全与审计	受限	landlock 自身限制未实现；返 EOPNOTSUPP
-447	memfd_secret	内存	完整	创建秘密内存文件
+444	landlock_create_ruleset	安全与审计	简化	分配 landlock 规则集对象并挂本地 fd；仅路径规则 ABI v1 子集
+445	landlock_add_rule	安全与审计	简化	PATH_BENEATH 规则挂到规则集，记录父目录路径与访问位
+446	landlock_restrict_self	安全与审计	简化	规则集快照挂到本进程过滤链；open/access 路径经 landlock_check 前缀匹配拒绝访问
+447	memfd_secret	内存	受限	memfd_secret_common 占位恒返 EOPNOTSUPP；无不可导出的秘密内存区
 448	process_mrelease	内存	受限	无进程内存释放子系统；返 EOPNOTSUPP
-449	futex_waitv	IPC	受限	多 futex 等待未实现（IPC 侧，归 Agent4）；返 EOPNOTSUPP
+449	futex_waitv	IPC	简化	向量轮询等待：先即时比对，任一 Futex 字与期望值不符即返回；等待期轮询用户内存字，受超时与待决信号 EINTR 约束；与既有 futex 模型一致为轮询，无内核阻塞唤醒
 450	set_mempolicy_home_node	内存	受限	无 NUMA 主节点策略；返 EOPNOTSUPP
 451	cachestat	文件系统	完整	读取文件页缓存统计
 452	fchmodat2	文件与目录	完整	按目录描述符修改权限（标志版）

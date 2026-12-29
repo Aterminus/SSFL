@@ -3,6 +3,26 @@
 /* SSFL 虚拟文件地址层与基础文件读写：路径规范化、VFS 后端分派、打开/读写/目录/元数据/读链接。 */
 #include "ssfl_internal.h"
 
+/* 根视图记录由 ssfl_ext_ctrl.cpp 维护（按进程）；此处只读取，原型在本文件局部声明，
+ * 避免改动 internal.h。 */
+extern "C" int32_t ssfl_ext_ctrl_get_root(int32_t pid, char *buf, uint32_t cap);
+
+/* norm 是否位于 root 之下（相等或 root + "/" 前缀）。root 为 "/" 或缺省时恒真。 */
+static bool ssfl_vpath_within_root(const char *norm, const char *root)
+{
+    if (!root || root[0] == '\0' || ssfl_streq(root, "/")) return true;
+    if (ssfl_streq(norm, root)) return true;
+    size_t rl = ssfl_strlen(root);
+    return ssfl_has_prefix(norm, root) && norm[rl] == '/';
+}
+
+/* 系统虚拟命名空间（/proc、/dev）不落在被隔离的真实 FS 树内，根边界校验豁免。 */
+static bool ssfl_vpath_is_system_virt(const char *v)
+{
+    return ssfl_streq(v, "/proc") || ssfl_has_prefix(v, "/proc/") ||
+           ssfl_streq(v, "/dev") || ssfl_has_prefix(v, "/dev/");
+}
+
 /* "/mp" 本身查挂载表/开目录要补尾斜杠；子路径保持原样。 */
 void ssfl_root_slash(char *path, uint32_t cap)
 {
@@ -295,11 +315,24 @@ int32_t ssfl_resolve_info(uint64_t upath, int32_t dirfd, ssfl_path_info *pi)
     if (rc < 0) return rc;
     if (raw[0] == '\0') return -ENOENT;
 
+    /* 读取当前进程记录的虚拟根视图（缺省 "/"）。 */
+    char root[kPathMax];
+    root[0] = '\0';
+    (void)ssfl_ext_ctrl_get_root(ssfl_cur_pid(), root, sizeof(root));
+
     char combined[kPathMax * 2u + 2u];
     if (raw[0] == '/') {
         size_t rlen = ssfl_strlen(raw);
-        if (rlen + 1u > sizeof(combined)) return -ENAMETOOLONG;
-        ssfl_memcpy(combined, raw, rlen + 1u);
+        if (root[0] && !ssfl_streq(root, "/")) {
+            /* 绝对路径基于进程根视图拼接：root + raw（raw 以 '/' 开头）。 */
+            size_t rl = ssfl_strlen(root);
+            if (rl + rlen + 1u > sizeof(combined)) return -ENAMETOOLONG;
+            ssfl_memcpy(combined, root, rl);
+            ssfl_memcpy(combined + rl, raw, rlen + 1u);
+        } else {
+            if (rlen + 1u > sizeof(combined)) return -ENAMETOOLONG;
+            ssfl_memcpy(combined, raw, rlen + 1u);
+        }
     } else {
         char base[kPathMax];
         if (dirfd == kAT_FDCWD) {
@@ -322,6 +355,10 @@ int32_t ssfl_resolve_info(uint64_t upath, int32_t dirfd, ssfl_path_info *pi)
     char norm[kPathMax];
     rc = ssfl_normalize_vpath(combined, norm, sizeof(norm));
     if (rc < 0) return rc;
+    /* 根边界：规范化后越出进程根视图的真实 FS 路径拒绝；系统虚拟命名空间豁免。 */
+    if (root[0] && !ssfl_streq(root, "/") && !ssfl_vpath_is_system_virt(norm) &&
+        !ssfl_vpath_within_root(norm, root))
+        return -EACCES;
     return ssfl_classify_vpath(norm, pi);
 }
 
@@ -488,6 +525,11 @@ int32_t ssfl_open_common(uint64_t upath, int32_t dirfd, uint64_t flags,
     uint32_t uflags = (uint32_t)flags;
     bool want_write = (uflags & kLinuxO_ACCMODE) != 0;
     bool create_trunc = (uflags & (kLinuxO_CREAT | kLinuxO_TRUNC)) != 0;
+    uint32_t lwant = want_write ? 0x0002u : 0x0001u;
+    if (pi.kind == SSFL_VK_VDIR || (uflags & kLinuxO_DIRECTORY))
+        lwant = want_write ? 0x0008u : 0x0004u;
+    rc = ssfl_ext_sec_landlock_check(pi.vpath, lwant);
+    if (rc < 0) return rc;
 
     if (pi.kind == SSFL_VK_VDIR) {
         if (want_write || create_trunc) return -EISDIR;

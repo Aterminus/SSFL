@@ -3,6 +3,17 @@
 /* SSFL 进程、时间、调度、信号与随机数系统调用。 */
 #include "ssfl_internal.h"
 
+/* 扩展状态辅助（ssfl_ext_proc.cpp）：rlimit、等待事件暂存、退出/继承钩子。 */
+extern "C" void ssfl_ext_proc_on_exit(int32_t pid, int32_t code);
+extern "C" void ssfl_ext_proc_on_fork(int32_t child, int32_t parent);
+extern "C" int32_t ssfl_ext_proc_get_rlimit(int32_t pid, uint32_t res,
+                                            ssfl_rlimit *out);
+extern "C" int32_t ssfl_ext_proc_set_rlimit(int32_t pid, uint32_t res,
+                                            const ssfl_rlimit *in);
+extern "C" int32_t ssfl_ext_wait_collect(void);
+extern "C" bool ssfl_ext_wait_match(int32_t want, int32_t self,
+                                    int32_t *cpid, int32_t *code);
+
 uint64_t ssfl_arch_prctl_common(uint64_t code, uint64_t addr)
 {
     thread_t *t = Schedule::this_thread();
@@ -128,12 +139,12 @@ uint64_t ssfl_nanosleep_common(uint64_t req_ptr, uint64_t rem_ptr)
 uint64_t ssfl_getrlimit_common(uint64_t res, uint64_t ubuf)
 {
     if (ubuf == 0) return (uint64_t)(int64_t)-EFAULT;
+    if (res > 15u) return (uint64_t)(int64_t)-EINVAL;
+    int32_t pid = ssfl_cur_pid();
+    if (pid < 0) return (uint64_t)(int64_t)-ESRCH;
     ssfl_rlimit rl;
-    rl.rlim_cur = 0x7fffffffffffffffull;
-    rl.rlim_max = 0x7fffffffffffffffull;
-    if (res == 7u) { rl.rlim_cur = 64; rl.rlim_max = 64; }
-    else if (res == 3u) { rl.rlim_cur = 256 * 1024u * 1024u; rl.rlim_max = rl.rlim_cur; }
-    else if (res > 15u) return (uint64_t)(int64_t)-EINVAL;
+    int32_t rc = ssfl_ext_proc_get_rlimit(pid, (uint32_t)res, &rl);
+    if (rc < 0) return (uint64_t)(int64_t)rc;
     if (!ssfl_copy_to_user(ubuf, &rl, sizeof(rl)))
         return (uint64_t)(int64_t)-EFAULT;
     return 0;
@@ -142,11 +153,17 @@ uint64_t ssfl_getrlimit_common(uint64_t res, uint64_t ubuf)
 uint64_t ssfl_prlimit64_common(uint64_t pid, uint64_t res,
                                       uint64_t new_rlim, uint64_t old_rlim)
 {
-    (void)pid;
+    int32_t me = ssfl_cur_pid();
+    if (me < 0) return (uint64_t)(int64_t)-ESRCH;
+    int32_t target = pid == 0 ? me : (int32_t)pid;
+    if (target != me) return (uint64_t)(int64_t)-EPERM;
+    if (res > 15u) return (uint64_t)(int64_t)-EINVAL;
     if (new_rlim != 0) {
         ssfl_rlimit nr;
         if (!ssfl_copy_from_user(&nr, new_rlim, sizeof(nr)))
             return (uint64_t)(int64_t)-EFAULT;
+        int32_t rc = ssfl_ext_proc_set_rlimit(me, (uint32_t)res, &nr);
+        if (rc < 0) return (uint64_t)(int64_t)rc;
     }
     if (old_rlim != 0) return ssfl_getrlimit_common(res, old_rlim);
     return 0;
@@ -253,9 +270,16 @@ uint64_t ssfl_wait4_common(uint64_t pid, uint64_t status_ptr,
                                   uint64_t options, uint64_t rusage_ptr)
 {
     (void)rusage_ptr;
+    int32_t me = ssfl_cur_pid();
+    if (me < 0) return (uint64_t)(int64_t)-ESRCH;
+    int32_t want = (int32_t)pid;
     int32_t cpid = 0, code = 0;
-    bool got = Schedule::ConsumeChildExitEvent(&cpid, &code);
-    if (!got) {
+    bool got = false;
+    for (;;) {
+        /* 内核退出事件环只能整体弹出，先收进暂存环再按 pid/进程组过滤。 */
+        (void)ssfl_ext_wait_collect();
+        got = ssfl_ext_wait_match(want, me, &cpid, &code);
+        if (got) break;
         if (options & 1u) { /* WNOHANG */
             if (status_ptr) {
                 int32_t zero = 0;
@@ -264,16 +288,8 @@ uint64_t ssfl_wait4_common(uint64_t pid, uint64_t status_ptr,
             }
             return 0;
         }
-        for (;;) {
-            Schedule::Yield();
-            if (Schedule::ConsumeChildExitEvent(&cpid, &code)) {
-                got = true;
-                break;
-            }
-        }
+        Schedule::Yield();
     }
-    if (!got) return (uint64_t)(int64_t)-ECHILD;
-    (void)pid;
     if (status_ptr) {
         int32_t w = (code & 0xff) << 8;
         if (!ssfl_copy_to_user(status_ptr, &w, sizeof(w)))
@@ -340,6 +356,8 @@ static uint64_t ssfl_fork_impl(void *frame, uint64_t new_stack)
             }
         }
         ssfl_unlock(fl);
+        ssfl_ext_proc_on_fork((int32_t)proc->id, parent_pid);
+        ssfl_ext_ctrl_on_fork((int32_t)proc->id, parent_pid);
     }
     Schedule::Resume();
     return proc->id;
@@ -386,6 +404,10 @@ uint64_t ssfl_exit_common(uint64_t code)
     for (int32_t fd = 3; fd < kMaxFd; fd++)
         (void)ssfl_close_common((uint64_t)fd);
     if (pid >= 0) {
+        ssfl_ext_proc_on_exit(pid, (int32_t)(code & 0xffu));
+        ssfl_ext_ctrl_on_exit(pid);
+        ssfl_ext_sec_release_pid(pid);
+        ssfl_ext_async_release_pid(pid);
         uint64_t fl = ssfl_lock();
         ssfl_proc_state *p = ssfl_proc_find_locked(pid, false);
         if (p) ssfl_memset(p, 0, sizeof(*p));
