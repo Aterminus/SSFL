@@ -214,6 +214,8 @@ failed=$(grep -a 'PROBE_FAILED=' "$SERIAL_LOG" | tail -1)
 echo "run-probe-qemu: 汇总: ${summary:-无} ${failed:-无}"
 
 if [ "$fail" -ne 0 ]; then
+    echo "run-probe-qemu: 串口日志 SSFL/探针相关行:" >&2
+    grep -aE 'ssfl|SSFL|probe|PROBE|module|Module|reloc|eco' "$SERIAL_LOG" | tail -n 120 >&2 || true
     echo "run-probe-qemu: 串口日志 tail:" >&2
     tail -n 40 "$SERIAL_LOG" >&2 || true
     echo "run-probe-qemu: FAIL" >&2; exit 1
