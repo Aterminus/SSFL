@@ -53,12 +53,13 @@ make check
 
 ### CI
 
-`.github/workflows/ci.yml` 在 `push` 和 `pull_request` 时跑两个 job：
+`.github/workflows/ci.yml` 是 SSFL 作为独立项目的门禁：不 clone、不拉取 SkylineSystem，只依赖本仓库和 runner 自带的 gcc/binutils。`push` 和 `pull_request` 时跑三个 job：
 
-- `audit`：单独用 `gcc -std=c11 -O2 -Wall -Wextra` 编译 `tools/ssfl_audit.c` 并运行清单审计，不依赖主仓库；
-- `kmod`：`git clone --depth 1` 主仓库 `SkylineSystem` 到 `$RUNNER_TEMP/SkylineSystem`，把当前 SSFL 检出拷进它的 `SSFL/` 目录，依次执行 `make check`（模块构建、重定位检查、清单审计）、`make -C gui all`（skygui / X11 / Wayland 五个静态 ELF）和 `tests/ssfl_probe.c` 的静态编译检查。
+- `audit`：用 `gcc -std=c11 -O2 -Wall -Wextra -Werror` 编译 `tools/ssfl_audit.c` 并运行清单审计；
+- `probe`：用 `gcc -nostdlib -static -no-pie -fno-stack-protector -fno-builtin -O2 -I include` 编译 `tests/ssfl_probe.c`，再用 `readelf` 校验产物是 `ET_EXEC`、无 `PT_INTERP`、无 `NEEDED`；
+- `spdx`：检查受控源文件（`.c/.cpp/.h/.sh/.md/Makefile/*.yml`）的 SPDX 头覆盖。
 
-QEMU 实机探针需要完整内核镜像与测试盘，不在 CI 内，按「验证」一节手动执行。
+模块 `ssfl_linux.ko` 的构建与重定位检查、`gui/` 静态 ELF（依赖 `graphic/skygui_abi.h`）和 QEMU 实机探针需要 SkylineSystem 的内核头文件、lib 头与完整镜像，属于主仓库构建/验证环节（主仓库 `make kernel` 会顺带构建 SSFL 模块），不在本仓库独立 CI 内执行；QEMU 探针按「验证」一节手动执行。
 
 ## 二维全局系统调用表
 
