@@ -1,4 +1,5 @@
 obj/
+/ssfl_probe
 tests/ssfl_probe
 gui/linux_gui_demo
 gui/x11/x11_server

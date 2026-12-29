@@ -468,7 +468,19 @@ uint64_t ssfl_chown_common(uint64_t upath, int32_t dirfd, uint64_t uid,
         if (!ok) return (uint64_t)(int64_t)-EPERM;
     }
     if (ssfl_fs_fstype(rp) == KMOD_VFS_FST_FATFS) return 0;
-    rc = ext4_chown(rp, (uint32_t)uid, (uint32_t)gid);
+    /* -1(0xFFFFFFFF) 表示该项不变；属主/属组实际变化后清除 suid/sgid。 */
+    ssfl_stat st;
+    uint32_t new_uid = (uint32_t)uid;
+    uint32_t new_gid = (uint32_t)gid;
+    bool changed = false;
+    if (ssfl_fs_stat_rpath(rp, true, &st) == 0) {
+        if (new_uid == kSsflCredInvalidId) new_uid = st.st_uid;
+        if (new_gid == kSsflCredInvalidId) new_gid = st.st_gid;
+        changed = (new_uid != st.st_uid || new_gid != st.st_gid);
+    }
+    rc = ext4_chown(rp, new_uid, new_gid);
+    if (rc == 0 && changed)
+        ext4_chmod(rp, st.st_mode & ~04111u);
     return (uint64_t)(int64_t)ssfl_norm_rc(rc);
 }
 

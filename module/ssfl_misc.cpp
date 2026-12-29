@@ -933,10 +933,16 @@ uint64_t ssfl_capget_common(uint64_t hdr, uint64_t data)
         return (uint64_t)(int64_t)-EFAULT;
     if (ver != 0x20080522u && ver != 0x19980330u && ver != 0x20071026u)
         return (uint64_t)(int64_t)-EINVAL;
+    int32_t cur = ssfl_cur_pid();
+    uint32_t eff = 0xffffffffu, prm = 0x1ffu, inh = 0u;
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(cur, true);
+    if (p) { eff = p->cap_eff; prm = p->cap_prm; inh = p->cap_inh; }
+    ssfl_unlock(fl);
+    /* 两套能力集（root/non-root）在本模块模型下填同一组本地位。 */
     uint32_t caps[6];
-    caps[0] = 0xffffffffu; caps[1] = 0x1ffu;
-    caps[2] = 0xffffffffu; caps[3] = 0x1ffu;
-    caps[4] = 0xffffffffu; caps[5] = 0x1ffu;
+    caps[0] = eff; caps[1] = prm; caps[2] = inh;
+    caps[3] = eff; caps[4] = prm; caps[5] = inh;
     uint64_t n = (ver == 0x19980330u) ? 16u : 24u;
     if (!ssfl_copy_to_user(data, caps, n))
         return (uint64_t)(int64_t)-EFAULT;
@@ -958,6 +964,15 @@ uint64_t ssfl_capset_common(uint64_t hdr, uint64_t data)
     uint64_t n = (ver == 0x19980330u) ? 16u : 24u;
     if (!ssfl_copy_from_user(caps, data, n))
         return (uint64_t)(int64_t)-EFAULT;
+    int32_t cur = ssfl_cur_pid();
+    uint64_t fl = ssfl_lock();
+    ssfl_proc_state *p = ssfl_proc_find_locked(cur, true);
+    if (p) {
+        p->cap_eff = caps[0];
+        p->cap_prm = caps[1];
+        p->cap_inh = caps[2];
+    }
+    ssfl_unlock(fl);
     return 0;
 }
 

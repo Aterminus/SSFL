@@ -172,16 +172,29 @@ uint64_t ssfl_prctl_common(uint64_t opt, uint64_t a1, uint64_t a2,
                                   uint64_t a3, uint64_t a4)
 {
     (void)a2; (void)a3; (void)a4;
-    if (opt == 15u) { /* PR_SET_NAME */
-        char name[16];
-        if (!ssfl_copy_from_user(name, a1, sizeof(name)))
-            return (uint64_t)(int64_t)-EFAULT;
-        return 0;
-    }
-    if (opt == 16u) { /* PR_GET_NAME */
+    if (opt == 15u) { /* PR_SET_NAME：写入模块本地线程名（最多 15 字节） */
+        if (a1 == 0) return (uint64_t)(int64_t)-EFAULT;
         char name[16];
         ssfl_memset(name, 0, sizeof(name));
-        ssfl_strcpy_cap(name, sizeof(name), "ssfl-task");
+        if (!ssfl_copy_from_user(name, a1, sizeof(name) - 1u))
+            return (uint64_t)(int64_t)-EFAULT;
+        name[15] = '\0';
+        int32_t pid = ssfl_cur_pid();
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+        if (p) ssfl_strcpy_cap(p->comm, sizeof(p->comm), name);
+        ssfl_unlock(fl);
+        return 0;
+    }
+    if (opt == 16u) { /* PR_GET_NAME：回读模块本地线程名 */
+        if (a1 == 0) return (uint64_t)(int64_t)-EFAULT;
+        char name[16];
+        ssfl_memset(name, 0, sizeof(name));
+        int32_t pid = ssfl_cur_pid();
+        uint64_t fl = ssfl_lock();
+        ssfl_proc_state *p = ssfl_proc_find_locked(pid, true);
+        if (p) ssfl_strcpy_cap(name, sizeof(name), p->comm);
+        ssfl_unlock(fl);
         if (!ssfl_copy_to_user(a1, name, sizeof(name)))
             return (uint64_t)(int64_t)-EFAULT;
         return 0;

@@ -283,6 +283,9 @@ ssfl_proc_state *ssfl_proc_find_locked(int32_t pid, bool create)
     /* 缺省本地 root 凭据；内核 cred 可用时以内核当前身份回填。 */
     free_slot->uid = free_slot->euid = free_slot->suid = free_slot->fsuid = 0u;
     free_slot->gid = free_slot->egid = free_slot->sgid = free_slot->fsgid = 0u;
+    ssfl_strcpy_cap(free_slot->comm, sizeof(free_slot->comm), "ssfl-task");
+    free_slot->cap_eff = free_slot->cap_prm = free_slot->cap_inh =
+        free_slot->cap_bnd = 0xffffffffu;
     ssfl_cred_sync_from_kernel(free_slot);
     ssfl_strcpy_cap(free_slot->cwd, sizeof(free_slot->cwd), "/mp");
     free_slot->cwd_len = (uint32_t)ssfl_strlen(free_slot->cwd);

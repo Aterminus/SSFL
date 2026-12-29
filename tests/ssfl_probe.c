@@ -255,6 +255,8 @@ static int run(void)
         for (int i = 0; i < 14 && same; i++) if (rb[i] != msg[i]) same = 0;
         check("write_lseek_read", wn == 14 && rn == 14 && same, rn);
         check("fstat_created_size", st2.st_size == 14, st2.st_size);
+        check("fstat_created_owner", st2.st_uid == 0 && st2.st_gid == 0 &&
+              (st2.st_mode & 0170000u) == 0100000u, st2.st_mode);
     }
 
     /* 6b) 越过当前 EOF 的 lseek 必须返回目标偏移，不能夹回旧文件大小。
@@ -550,17 +552,48 @@ static int run(void)
     check("vnamespace_enoent", ebad == -2 && aok == 0, ebad);
     (void)ssfl_linux_call(SSFL_NR_chdir, (uint64_t)"/mp", 0, 0, 0, 0, 0);
 
-    /* 8) 进程杂项与调度/时间/限制/futex */
+    /* 8) 进程杂项与调度/时间/限制/futex；身份凭据回读与安全位自检 */
     long uid = (long)ssfl_linux_call(SSFL_NR_getuid, 0, 0, 0, 0, 0, 0);
     long euid = (long)ssfl_linux_call(SSFL_NR_geteuid, 0, 0, 0, 0, 0, 0);
     long gid = (long)ssfl_linux_call(SSFL_NR_getgid, 0, 0, 0, 0, 0, 0);
     long egid = (long)ssfl_linux_call(SSFL_NR_getegid, 0, 0, 0, 0, 0, 0);
     check("uid_gid_zero", uid == 0 && euid == 0 && gid == 0 && egid == 0, uid);
+    uint32_t ru = 9, eu = 9, su = 9, rg = 9, eg = 9, sg = 9;
+    r = (long)ssfl_linux_call(SSFL_NR_getresuid, (uint64_t)&ru,
+                              (uint64_t)&eu, (uint64_t)&su, 0, 0, 0);
+    long rr2 = (long)ssfl_linux_call(SSFL_NR_getresgid, (uint64_t)&rg,
+                                     (uint64_t)&eg, (uint64_t)&sg, 0, 0, 0);
+    check("getresuid_gid_zero", r == 0 && rr2 == 0 && ru == 0 && eu == 0 &&
+          su == 0 && rg == 0 && eg == 0 && sg == 0, ru);
+    long ng = (long)ssfl_linux_call(SSFL_NR_getgroups, 0, 0, 0, 0, 0, 0);
+    uint32_t grp[8] = {9, 9, 9, 9, 9, 9, 9, 9};
+    long rg3 = (long)ssfl_linux_call(SSFL_NR_getgroups, 8, (uint64_t)grp,
+                                     0, 0, 0, 0);
+    check("getgroups", ng >= 0 && rg3 == 0, ng);
     r = (long)ssfl_linux_call(SSFL_NR_set_tid_address, 0, 0, 0, 0, 0, 0);
     check("set_tid_address", r == tid, r);
     r = (long)ssfl_linux_call(SSFL_NR_prctl, 15, (uint64_t)"ssfl-probe",
                               0, 0, 0, 0);
-    check("prctl_set_name", r == 0, r);
+    char nm[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    long rn = (long)ssfl_linux_call(SSFL_NR_prctl, 16, (uint64_t)nm,
+                                    0, 0, 0, 0);
+    int name_ok = (r == 0 && rn == 0 && str_eq(nm, "ssfl-probe"));
+    check("prctl_set_get_name", name_ok, rn);
+    long dum0 = (long)ssfl_linux_call(SSFL_NR_prctl, 4, 0, 0, 0, 0, 0);
+    long dum1 = (long)ssfl_linux_call(SSFL_NR_prctl, 3, 0, 0, 0, 0, 0);
+    (void)ssfl_linux_call(SSFL_NR_prctl, 4, 1, 0, 0, 0, 0);
+    long dum2 = (long)ssfl_linux_call(SSFL_NR_prctl, 3, 0, 0, 0, 0, 0);
+    check("prctl_dumpable", dum0 == 0 && dum1 == 0 && dum2 == 1, dum1);
+    (void)ssfl_linux_call(SSFL_NR_prctl, 38, 1, 0, 0, 0, 0);
+    long nnp = (long)ssfl_linux_call(SSFL_NR_prctl, 39, 0, 0, 0, 0, 0);
+    check("prctl_no_new_privs", nnp == 1, nnp);
+    {
+        uint32_t chdr[2] = {0x20080522u, 0};
+        uint32_t cdata[6] = {9, 9, 9, 9, 9, 9};
+        long cr = (long)ssfl_linux_call(SSFL_NR_capget, (uint64_t)chdr,
+                                       (uint64_t)cdata, 0, 0, 0, 0);
+        check("capget", cr == 0 && cdata[0] != 0 && cdata[1] != 0, cr);
+    }
     r = (long)ssfl_linux_call(SSFL_NR_set_robust_list, 0, 24, 0, 0, 0, 0);
     check("set_robust_list", r == 0, r);
     r = (long)ssfl_linux_call(SSFL_NR_sched_yield, 0, 0, 0, 0, 0, 0);
