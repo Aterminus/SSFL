@@ -828,7 +828,7 @@ static int run(void)
             p[0] = 0x5a;
             p[4095] = 0xa5;
             long m2 = (long)ssfl_linux_call(SSFL_NR_mremap, (uint64_t)mp,
-                                            4096, 8192, 0, 0, 0);
+                                            4096, 8192, 1, 0, 0);
             if (m2 > 0) {
                 volatile unsigned char *q = (volatile unsigned char *)(uint64_t)m2;
                 ok = (q[0] == 0x5a && q[4095] == 0xa5 && q[4096] == 0);

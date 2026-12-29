@@ -315,6 +315,16 @@ static void probe_extended_tests(void)
                   rbuf[4] == 'o' && wr2 == 3 && rm2 == 3 &&
                   rbuf2[0] == 'o' && rbuf2[2] == '!');
         long sd = sr == 0 ? e2(SSFL_NR_shutdown, (uint64_t)pair[0], 1) : -999;
+        if (!(ok && sd == 0)) {
+            log_i64("[ssfl] sp sr=", sr, "");
+            log_i64("[ssfl] sp sm=", sm, "");
+            log_i64("[ssfl] sp rm=", rm, "");
+            log_i64("[ssfl] sp wr2=", wr2, "");
+            log_i64("[ssfl] sp rm2=", rm2, "");
+            log_i64("[ssfl] sp sd=", sd, "");
+            log_i64("[ssfl] sp rbuf4=", rbuf[4], "");
+            log_i64("[ssfl] sp rbuf2_2=", rbuf2[2], "");
+        }
         check("unix_socketpair_sendmsg_recvmsg", ok && sd == 0, sm);
         if (sr == 0) {
             (void)e1(SSFL_NR_close, (uint64_t)pair[0]);

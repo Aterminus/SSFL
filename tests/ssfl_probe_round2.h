@@ -91,13 +91,20 @@ static void probe_round2_tests(void)
     {
         long fd = r2_4(SSFL_NR_openat, (uint64_t)(int64_t)-100,
                        (uint64_t)"/mp/ssfl_r2_sync.tmp", 0x241u, 0644);
+        log_i64("[ssfl] r2A openat ", fd, "");
         long wr = fd >= 3 ? r2_3(SSFL_NR_write, (uint64_t)fd,
                                  (uint64_t)"r2-sync", 7) : -999;
+        log_i64("[ssfl] r2A write ", wr, "");
         long fs = fd >= 3 ? r2_1(SSFL_NR_fsync, (uint64_t)fd) : -999;
+        log_i64("[ssfl] r2A fsync ", fs, "");
         long fd2 = fd >= 3 ? r2_1(SSFL_NR_fdatasync, (uint64_t)fd) : -999;
+        log_i64("[ssfl] r2A fdatasync ", fd2, "");
         long sr = fd >= 3 ? r2_4(SSFL_NR_sync_file_range, (uint64_t)fd, 0, 7, 0) : -999;
+        log_i64("[ssfl] r2A sync_file_range ", sr, "");
         long ra = fd >= 3 ? r2_3(SSFL_NR_readahead, (uint64_t)fd, 0, 7) : -999;
+        log_i64("[ssfl] r2A readahead ", ra, "");
         long sf = r2_0(SSFL_NR_syncfs);
+        log_i64("[ssfl] r2A syncfs ", sf, "");
         if (fd >= 3) (void)r2_1(SSFL_NR_close, (uint64_t)fd);
         (void)r2_1(SSFL_NR_unlink, (uint64_t)"/mp/ssfl_r2_sync.tmp");
         /* 脚手架：接受成功或明确受限 errno；待接线后收紧 fsync/fdatasync==0。 */
@@ -105,7 +112,9 @@ static void probe_round2_tests(void)
         check("r2_sync_file_range_readahead", sr >= -22 && ra >= -22, ra);
         check("r2_syncfs", sf >= -22, sf);
     }
+    log_i64("[ssfl] r2 block ", 0, "B");
 
+    log_i64("[ssfl] r2 block ", 1, "B");
     /* B) 内存锁定 / 保护键 / IO 优先级（4 条 check）。 */
     {
         long mp = r2_6(SSFL_NR_mmap, 0, 4096, 3, 0x22u, (uint64_t)-1, 0);
@@ -125,6 +134,7 @@ static void probe_round2_tests(void)
         check("r2_ioprio_set_get", is >= -22 && ig >= -22, is);
     }
 
+    log_i64("[ssfl] r2 block ", 2, "C");
     /* C) 进程与命名空间（5 条 check）。 */
     {
         long me = r2_0(SSFL_NR_getpid);
@@ -142,6 +152,7 @@ static void probe_round2_tests(void)
         check("r2_mount_umount_view", mount >= -22 && umnt >= -22, umnt);
     }
 
+    log_i64("[ssfl] r2 block ", 3, "D");
     /* D) 等待与事件分发（3 条 check）。 */
     {
         /* EPOLLET(1<<3)=8：epoll 注册边沿触发，eventfd 写一次后只上报一次。 */
@@ -200,6 +211,7 @@ static void probe_round2_tests(void)
         check("r2_futex_waitv_wait_wake", fwv >= -22 && fw >= -22 && fww >= -22, fww);
     }
 
+    log_i64("[ssfl] r2 block ", 4, "E");
     /* E) seccomp 过滤（计划 2 条 check）。 */
     {
         /* SECCOMP_GET_ACTION_AVAIL(2)：查询 SECCOMP_RET_ALLOW(0x7fff0000)。 */
@@ -211,6 +223,7 @@ static void probe_round2_tests(void)
         check("r2_seccomp_set_filter_reject", sf == -22 || sf == -45 || sf == -1, sf);
     }
 
+    log_i64("[ssfl] r2 block ", 5, "F");
     /* F) Landlock（2 条 check）。 */
     {
         struct { uint32_t version; uint32_t handled_access; } ruleset = {0, 0};
@@ -222,6 +235,7 @@ static void probe_round2_tests(void)
         check("r2_landlock_add_rule_restrict", ar >= -22 && rs >= -22, rs);
     }
 
+    log_i64("[ssfl] r2 block ", 6, "G");
     /* G) 异步 IO（2 条 check）。 */
     {
         /* 原生 AIO：context 句柄先置 0。 */
@@ -242,6 +256,7 @@ static void probe_round2_tests(void)
               us >= -22 && ure >= -22 && urg >= -22, urg);
     }
 
+    log_i64("[ssfl] r2 block ", 7, "H");
     /* H) 机密内存（计划 1 条 check）。 */
     {
         long ms = r2_1(SSFL_NR_memfd_secret, 0);
