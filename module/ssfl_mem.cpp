@@ -25,20 +25,30 @@ constexpr uint64_t kRemapFixed = 2ull;
  * RefSharedPhys 挂载；munmap/进程退出 CleanPM 经 VMM_SHARED_BIT 走
  * FreeSharedRegion 递减，对象 close 时释放主人份额。 */
 static uint64_t ssfl_mmap_memfd(pagemap_t *pm, const ssfl_fd_meta *fm,
-                                uint64_t aligned_len, uint64_t pages,
-                                uint64_t offset, bool fixed, uint64_t addr)
+                                uint64_t length, uint64_t aligned_len,
+                                uint64_t pages, uint64_t offset,
+                                bool fixed, uint64_t addr)
 {
     ssfl_stat st;
     if (!ssfl_memfd_stat(fm, &st)) return (uint64_t)(int64_t)-EBADF;
     uint64_t size = (uint64_t)st.st_size;
-    if (offset >= size || offset + aligned_len < offset ||
-        offset + aligned_len > size)
+    /* Linux 语义：长度按页向上取整，文件映射可覆盖到文件末尾所在
+     * 页的页边界（最后一页不足部分零填充）；不能用对齐后长度直接
+     * 与文件大小比较，否则非页对齐 shm 池会被误判 EINVAL。
+     * 客户端传原始长度、服务端按页对齐长度都应接受。 */
+    uint64_t rounded_size = (size + 4095u) & ~4095ull;
+    if (offset >= size || offset + length < offset ||
+        offset + length > rounded_size)
         return (uint64_t)(int64_t)-EINVAL;
     uint64_t phys[kMemfdLocalMaxPages];
-    uint32_t np = ssfl_memfd_backing_snapshot(fm, (uint32_t)aligned_len, phys);
+    uint64_t want_bytes = offset + aligned_len;
+    if (want_bytes > rounded_size ||
+        want_bytes > (uint64_t)kMemfdLocalMaxPages * 4096ull)
+        return (uint64_t)(int64_t)-EINVAL;
+    uint32_t np = ssfl_memfd_backing_snapshot(fm, (uint32_t)want_bytes, phys);
     if (np == 0) return (uint64_t)(int64_t)-ENOMEM;
     uint64_t start_pg = offset >> 12;
-    if (start_pg >= np) return (uint64_t)(int64_t)-EINVAL;
+    if (start_pg + pages > np) return (uint64_t)(int64_t)-EINVAL;
 
     uint64_t vflags = MM_READ | MM_WRITE | MM_USER;
     uint64_t sflags = vflags | VMM_SHARED_BIT;
@@ -151,7 +161,8 @@ uint64_t ssfl_mmap_common(uint64_t addr, uint64_t length, uint64_t prot,
     uint64_t aligned_len = pages * 4096u;
 
     if (file_map && fm.kind == SSFL_VK_MEMFD)
-        return ssfl_mmap_memfd(pm, &fm, aligned_len, pages, offset, fixed, addr);
+        return ssfl_mmap_memfd(pm, &fm, length, aligned_len, pages, offset,
+                               fixed, addr);
 
     uint64_t ret;
     if (fixed) {

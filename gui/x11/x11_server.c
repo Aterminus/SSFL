@@ -866,7 +866,7 @@ static void req_query_tree(x11_client_t *c, const uint8_t *buf, size_t total)
 static void req_intern_atom(x11_client_t *c, const uint8_t *buf, size_t total)
 {
     if (total < 8u) { send_error(c, XERR_Length, 0, 0, XOP_InternAtom); return; }
-    uint16_t nlen = xrd16(buf + 6);
+    uint16_t nlen = xrd16(buf + 4);
     size_t off = 8u;
     if (off + nlen > total) { send_error(c, XERR_Length, 0, 0, XOP_InternAtom); return; }
     if (nlen == 0u) {
@@ -931,7 +931,7 @@ static void req_set_input_focus(x11_client_t *c, const uint8_t *buf, size_t tota
 {
     if (total < 12u) { send_error(c, XERR_Length, 0, 0, XOP_SetInputFocus); return; }
     uint32_t focus = xrd32(buf + 4);
-    uint32_t revert = buf[6];
+    uint32_t revert = buf[1];
     if (focus != 0u && focus != X11_ROOT_ID) {
         x11_win_t *wn = win_find(c, focus);
         if (!wn) { send_error(c, XERR_Window, focus, 0, XOP_SetInputFocus); return; }
@@ -1161,7 +1161,7 @@ static void req_get_image(x11_client_t *c, const uint8_t *buf, size_t total)
 static void req_query_extension(x11_client_t *c, const uint8_t *buf, size_t total)
 {
     if (total < 8u) { send_error(c, XERR_Length, 0, 0, XOP_QueryExtension); return; }
-    uint16_t nlen = xrd16(buf + 6);
+    uint16_t nlen = xrd16(buf + 4);
     if (8u + nlen > total) { send_error(c, XERR_Length, 0, 0, XOP_QueryExtension); return; }
     const char *name = (const char *)(buf + 8u);
     int shm = (nlen == 7u && xstrncmp(name, "MIT-SHM", 7u) == 0);
@@ -1470,6 +1470,7 @@ static int process_requests(x11_client_t *c)
     while (c->rx_len >= 4u) {
         uint16_t words = xrd16(c->rx + 2);
         if (words < 1u) return -1;
+
         size_t total = (size_t)words * 4u;
         if (total > RX_CAP) return -1;
         if (total > c->rx_len) break;

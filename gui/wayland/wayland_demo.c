@@ -878,6 +878,7 @@ static int demo_main(void)
     g_st.configured = 0; g_st.ready = 0;
     g_shm = 0;
     memzero(g_iface, sizeof(g_iface));
+    for (unsigned i = 0; i < sizeof(g_iface); i++) g_iface[i] = 0xFFu;
     g_iface[OBJ_DISPLAY] = IF_DISPLAY;
 
     int fd = connect_retry();
@@ -957,9 +958,15 @@ static int demo_main(void)
     if (memfd < 0) { log_str("[wldemo] memfd failed\n"); print_summary(); return 1; }
     (void)sx6(NR_ftruncate, (uint64_t)memfd, (uint64_t)SHM_SIZE,
               0, 0, 0, 0);
-    g_shm = (uint32_t *)(uintptr_t)sx6(NR_mmap, 0u, (uint64_t)SHM_SIZE,
+    int64_t shm_rv = sx6(NR_mmap, 0u, (uint64_t)SHM_SIZE,
               (uint64_t)(PROT_READ | PROT_WRITE), (uint64_t)MAP_SHARED,
               (uint64_t)memfd, 0u);
+    if (shm_rv < 0 && shm_rv >= -4095) {
+        log_int("[wldemo] mmap failed rc=", (uint32_t)(-(int32_t)shm_rv));
+        print_summary();
+        return 1;
+    }
+    g_shm = (uint32_t *)(uintptr_t)shm_rv;
     if (g_shm == (uint32_t *)(uintptr_t)-1) {
         log_str("[wldemo] mmap failed\n"); print_summary(); return 1;
     }

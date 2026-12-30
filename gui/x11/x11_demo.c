@@ -271,6 +271,9 @@ static long write_all(int fd, const void *buf, size_t len)
 
 static long req_send(int fd)
 {
+    /* X11 请求长度按 4 字节字对齐；名字等尾部字节不足时补零，
+       否则服务端按 length 字段等待完整 4 字节倍数会永久阻塞。 */
+    while (g_req_len & 3u) g_req[g_req_len++] = 0u;
     long rc = write_all(fd, g_req, g_req_len);
     req_reset();
     if (rc == 0) g_req_sent++;
@@ -293,18 +296,31 @@ static long read_full(int fd, void *buf, size_t len)
     return 0;
 }
 
-/* 读一帧 Reply/Error。返回 1=Reply，0=Error，-1=断连。body 为 32 字节头。 */
+/* 读一帧 Reply/Error。返回 1=Reply，0=Error，-1=断连。
+ * body 输出 24 字节 Reply 字段区（线路 32 字节头之后的部分），与各探针
+ * 按标准 X11 Reply 布局（present@0 / major@4 / atom@0 等）读取的口径一致。 */
 static int read_reply(int fd, uint8_t *body)
 {
-    if (read_full(fd, body, 32u) < 0) return -1;
-    if (body[0] == 0u) { g_errors++; return 0; }
+    uint8_t hdr[32];
+    if (read_full(fd, hdr, 32u) < 0) return -1;
+    if (hdr[0] == 0u) {
+        g_errors++;
+        memzero(body, 24u);
+        return 0;
+    }
     g_replies++;
-    uint16_t words = xrd16(body + 6);
+    for (size_t i = 0; i < 24u; i++) body[i] = hdr[8u + i];
+    uint16_t words = xrd16(hdr + 6);
     if (words > 8u) {
         static uint8_t extra[32768u];
-        size_t n = (size_t)(words - 8u) * 4u;
-        if (n > sizeof(extra)) n = sizeof(extra);
-        if (read_full(fd, extra, n) < 0) return -1;
+        size_t remain = (size_t)(words - 8u) * 4u;
+        size_t off = 0;
+        while (remain > 0) {
+            size_t chunk = remain > sizeof(extra) ? sizeof(extra) : remain;
+            if (read_full(fd, extra, chunk) < 0) return -1;
+            (void)off;
+            remain -= chunk;
+        }
     }
     return 1;
 }
@@ -409,7 +425,7 @@ static void req_configure_window(int fd, uint32_t win, int16_t x, int16_t y,
                                   uint16_t w, uint16_t h)
 {
     req_reset();
-    req_u8(XOP_ConfigureWindow); req_u8(0); req_u16(8);
+    req_u8(XOP_ConfigureWindow); req_u8(0); req_u16(7);
     req_u32(win);
     req_u32(CFG_X | CFG_Y | CFG_Width | CFG_Height);
     req_u32((uint32_t)x); req_u32((uint32_t)y);
@@ -439,7 +455,7 @@ static void req_intern_atom(int fd, const char *name)
 static void req_change_property(int fd, uint32_t win, uint32_t atom)
 {
     req_reset();
-    req_u8(XOP_ChangeProperty); req_u8(0); req_u16(6);
+    req_u8(XOP_ChangeProperty); req_u8(0); req_u16(7);
     req_u32(win); req_u32(atom); req_u32(atom);
     req_u16(8); req_u8(0); req_u8(1);
     req_u32(4);
@@ -452,7 +468,7 @@ static void req_change_keyboard_mapping(int fd)
     /* first=8, per=2, 4 个键码：ASCII a b c d */
     req_reset();
     req_u8(XOP_ChangeKeyboardMapping); req_u8(4); req_u16(2 + 4 * 2);
-    req_u8(8); req_u8(2);
+    req_u8(8); req_u8(2); req_u16(0);
     req_u32(0x61u); req_u32(0u);
     req_u32(0x62u); req_u32(0u);
     req_u32(0x63u); req_u32(0u);
@@ -575,7 +591,7 @@ static void probe_keyboard(int fd)
 
     /* ChangeKeyboardControl 为单向请求，无 Reply。 */
     req_reset();
-    req_u8(XOP_ChangeKeyboardControl); req_u8(0); req_u16(3);
+    req_u8(XOP_ChangeKeyboardControl); req_u8(0); req_u16(4);
     req_u32(1u); req_u32(50u); req_u32(80u);
     (void)req_send(fd);
 }
@@ -630,12 +646,13 @@ static void probe_shm(int fd, uint32_t win)
     shm_send_attach(fd, 1u, (int32_t)shmid, 0);
     shm_send_put_image(fd, 1u, 0u, 200, 200, 32u, 32u);
 
-    /* ShmGetImage 回读 16x16 到共享段偏移 1024（数据走共享段，无 Reply） */
+    /* ShmGetImage 回读 16x16 到共享段偏移 1024（数据走共享段，无 Reply）。
+       服务端布局：drawable@4, x/y/w/h@8..15, shmseg@20, offset@24，共 28 字节。 */
     req_reset();
     req_u8((uint8_t)g_ext_major); req_u8(SHM_MINOR_GetImage); req_u16(7);
     req_u32(win);
     req_i16(200); req_i16(200); req_u16(16); req_u16(16);
-    req_u32(0xFFFFFFFFu); req_u8(2u); req_u8(0);
+    req_u32(0u);
     req_u32(1u); req_u32(1024u);
     (void)req_send(fd);
 
