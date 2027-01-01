@@ -500,9 +500,15 @@ extern "C" uint64_t ssfl_spawn_linux_entry(uint64_t upath, uint64_t uargv,
     proc_t *caller = Schedule::this_proc();
     if (!caller) return (uint64_t)(int64_t)-ESRCH;
     uint32_t saved_eco = caller->eco;
-    caller->eco = KMOD_ECO_EXTERNAL;
+    /* 借用外部行(eco=1)只作用于本线程（线程级覆盖），绝不改写 proc->eco：
+       否则同进程其它线程在加载窗口内发出的原生系统调用（如 mmap=14）会被
+       路由到 Linux 行（14=rt_sigprocmask）而返回 -EINVAL(-22)。 */
+    thread_t *self = Schedule::this_thread();
+    uint32_t saved_ov = self ? self->eco_override : 0u;
+    if (self) self->eco_override = KMOD_ECO_EXTERNAL + 1u;
     uint64_t loaded = sys_load(upath, uargv, uenvp, 0, 0, 0, nullptr);
-    caller->eco = saved_eco;
+    if (self) self->eco_override = saved_ov;
+    (void)saved_eco;
     if ((int64_t)loaded < 0) return loaded;
     int32_t child = (int32_t)loaded;
     /* 子进程首次系统调用前先把可执行路径记进 SSFL 进程表，供 /proc/self/exe。 */

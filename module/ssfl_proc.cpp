@@ -1034,9 +1034,14 @@ extern "C" uint64_t ssfl_launch_tool_entry(uint64_t tool_id, uint64_t a1,
     }
 
     uint32_t saved_eco = caller->eco;
-    caller->eco = KMOD_ECO_EXTERNAL;
+    /* 同 400 端口：eco=1 只在调用线程上生效（线程级覆盖），不改 proc->eco，
+       避免同进程其它线程在 sys_load 窗口内把原生 syscall 路由到 Linux 行。 */
+    thread_t *self = Schedule::this_thread();
+    uint32_t saved_ov = self ? self->eco_override : 0u;
+    if (self) self->eco_override = KMOD_ECO_EXTERNAL + 1u;
     uint64_t loaded = sys_load(u_ld, u_argv, u_envp, 0, 0, 0, nullptr);
-    caller->eco = saved_eco;
+    if (self) self->eco_override = saved_ov;
+    (void)saved_eco;
     ssfl_user_arena_free(arena);
     if ((int64_t)loaded < 0) return loaded;
     int32_t child = (int32_t)loaded;

@@ -5,7 +5,7 @@
 # SSFL/tests/run_probe_qemu.sh — eco=1 用户态探针的一键静态构建 + 可选注入 +
 # 无头 QEMU 访客回归（WSL / Linux 原生，POSIX sh）。
 #
-# 链路（与 SSFL/README「验证」一节对齐）：
+# 链路（与 https://aterminus.github.io/docs/skylinesystem/ssfl-repo 「验证」一节对齐）：
 #   1) 用宿主 gcc 把 tests/ssfl_probe.c 编成无 libc 静态 ELF（ET_EXEC、无
 #      PT_INTERP、无 NEEDED），与 CI probe job 同一组编译/检查 flags；
 #   2) 若存在已暂存的 ext4 测试盘：把探针替换为镜像内 /hw.elf（先备份、

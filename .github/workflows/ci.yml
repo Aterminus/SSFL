@@ -8,7 +8,7 @@
 #   spdx     受控源文件的 SPDX 头覆盖检查
 # 模块 kernel.ssfl.linux.ko 的构建/重定位检查、gui 静态 ELF 与 QEMU 实机探针需要
 # 内核头文件、lib 头与完整镜像，属于 SkylineSystem 主仓库的构建/验证环节，
-# 不在本仓库独立 CI 内执行（见 README「构建与审计」「验证」）。
+# 不在本仓库独立 CI 内执行（见 https://aterminus.github.io/docs/skylinesystem/ssfl-repo 「构建与审计」「验证」）。
 name: SSFL CI
 
 on:
